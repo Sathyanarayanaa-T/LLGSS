@@ -1,0 +1,241 @@
+\documentclass[11pt, a4paper]{article}
+\usepackage[a4paper, margin=2.2cm]{geometry}
+\usepackage{fontspec}
+\usepackage[english, bidi=basic, provide=*]{babel}
+\babelprovide[import, onchar=ids fonts]{english}
+\babelfont{rm}{Noto Sans}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{PrimaryBlue}{HTML}{1B365D}
+\definecolor{AccentTeal}{HTML}{006D77}
+\definecolor{CodeBg}{HTML}{F6F8FA}
+\definecolor{BorderGray}{HTML}{D0D7DE}
+
+\lstset{
+    basicstyle=\ttfamily\footnotesize,
+    backgroundcolor=\color{CodeBg},
+    frame=single,
+    rulecolor=\color{BorderGray},
+    breaklines=true,
+    columns=fullflexible,
+    keepspaces=true,
+    tabsize=2,
+    aboveskip=8pt,
+    belowskip=8pt
+}
+
+\setlength{\parskip}{5pt}
+\setlength{\parindent}{0pt}
+
+\begin{document}
+
+\begin{center}
+    {\LARGE\bfseries\color{PrimaryBlue} LLGSS Phased Execution Plan}\\[6pt]
+    {\large Incremental Delivery Roadmap for IDE Coding Agents (Phases 0--7)}\\[10pt]
+\end{center}
+
+\begin{table}[h!]
+\centering
+\small
+\begin{tabularx}{\textwidth}{l X l X}
+\toprule
+\textbf{Document Type} & Engineering Execution Plan & \textbf{Source Spec} & \texttt{documentations/HLD.tex} \\
+\textbf{Test Spec} & \texttt{llgss\_\allowbreak{}testing\_\allowbreak{}verification\_\allowbreak{}architecture.tex} & \textbf{Workflow} & 1 Phase per Branch/PR + CTest Gates \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Execution Rules \& Pre-Coding Gap Closures}
+
+This document breaks the LLGSS v1 implementation into eight sequential phases (Phases 0--7). Each phase is scoped to be independently verifiable by an IDE coding agent without requiring a live Wayland session, physical GPU, or LG TV for core CI checks.
+
+\subsection{Agent Execution Rules}
+\begin{itemize}
+    \item \textbf{Single-Phase Isolation:} Implement exactly one phase per branch/PR. Do not start Phase $N+1$ until all cumulative exit gates for Phases $0 \dots N$ pass.
+    \item \textbf{Shared Core Discipline:} Over 80\% of code must live in \texttt{src/core/}, \texttt{src/codec/}, and \texttt{src/net/}. OS-specific headers (\texttt{pipewire}, \texttt{dxgi}, \texttt{wasapi}) are strictly forbidden outside \texttt{src/platform/}.
+    \item \textbf{Pre-Coding Gap Closures:} Before writing Phase 1 production code, define missing audio contracts (\texttt{AudioFrame}, \texttt{IAudioCapture}, \texttt{IAudioEncoder}), a shared monotonic clock (\texttt{std::chrono::steady\_clock}), and headless test fakes in \texttt{tests/fakes/}.
+\end{itemize}
+
+\section{Target Repository Layout}
+
+\begin{lstlisting}[caption={Cross-Platform Repository Structure}]
+LLGSS/
++-- CMakeLists.txt
++-- CMakePresets.json              # linux-debug, linux-asan, linux-tsan, windows-msvc-*
++-- spikes/webos_webrtc_probe/     # Phase 0 LG TV browser validation spike
++-- src/
+|   +-- core/                      # Interfaces, SPSC ring buffer, clock, metrics, config
+|   +-- codec/                     # FFmpegVideoEncoder, OpusAudioEncoder, HardwareProber
+|   +-- net/                       # libdatachannel WebRTC transport, HTTP/WS signaling
+|   +-- platform/
+|       +-- linux/                 # XDG Portal, PipeWire DMA-BUF/SHM video & audio
+|       +-- windows/               # DXGI Desktop Duplication, WASAPI loopback
++-- web/                           # Vanilla HTML5/JS client (index.html, app.js)
++-- tests/
+    +-- fakes/                     # SyntheticVideoCapture, SyntheticAudioCapture
+    +-- unit/                      # GoogleTest unit & state-machine tests
+    +-- integration/               # In-process encoder + libdatachannel loopback tests
+    +-- e2e/                       # Playwright Chromium E2E & latency soak scripts
+\end{lstlisting}
+
+\section{Phased Delivery Roadmap}
+
+\subsection{Phase 0: Day-1 Risk Spike (LG webOS) \& Repo Scaffolding}
+\textbf{Objective:} De-risk LG webOS browser WebRTC/TLS/H.264 behavior before writing core C++ code, and lock the CMake + CTest build skeleton.
+\begin{itemize}
+    \item \textbf{Deliverables:}
+    \begin{itemize}
+        \item Standalone spike (\texttt{spikes/webos\_webrtc\_probe/}) serving an HTML5 \texttt{<video>} client over LAN HTTP/WS (and optional self-signed HTTPS/WSS) streaming a 1080p60 H.264 Constrained Baseline + Opus test pattern to the LG TV.
+        \item Root \texttt{CMakeLists.txt} and \texttt{CMakePresets.json} (\texttt{linux-debug}, \texttt{linux-asan}, \texttt{linux-tsan}, \texttt{linux-release}, \texttt{windows-msvc-debug}, \texttt{windows-msvc-release}) using \texttt{FetchContent} for \texttt{libdatachannel} and GoogleTest, plus \texttt{pkg-config} / dynamic loading for FFmpeg and PipeWire.
+    \end{itemize}
+    \item \textbf{Verification \& Exit Gate:}
+    \begin{itemize}
+        \item Smoke unit test compiles with C++20 and links \texttt{libdatachannel}, \texttt{libavcodec}, and \texttt{libopus}.
+        \item Manual LG TV checklist confirms: (1) whether plain LAN \texttt{http://} + \texttt{ws://} permits \texttt{RTCPeerConnection}, (2) exact H.264 \texttt{profile-level-id} hardware-decoded by webOS, and (3) clean Opus playback. Findings recorded in \texttt{AGENTS.md}.
+    \end{itemize}
+\end{itemize}
+
+\subsection{Phase 1: Core Interfaces, Monotonic Clock \& Lock-Free SPSC Pipeline}
+\textbf{Objective:} Implement the 100\% platform-agnostic concurrency and interface layer (\texttt{HLD.tex} L83--122, L227--296).
+\begin{itemize}
+    \item \textbf{Deliverables:}
+    \begin{itemize}
+        \item Core headers: \texttt{DisplayTarget}, RAII \texttt{GpuFrame} (with custom deleter for DMA-BUF FD / D3D11 ref / CPU buffer), \texttt{IVideoCapture}, \texttt{EncodedPacket}, \texttt{IVideoEncoder}, \texttt{AudioFrame}, \texttt{IAudioCapture}, and \texttt{IAudioEncoder}.
+        \item Lock-free \texttt{SpscRingBuffer<T, Capacity>} (capacity 1--2) with \textbf{drop-oldest / overwrite-on-full} semantics.
+        \item \texttt{PipelineCoordinator} managing the 4-thread model with \texttt{std::stop\_token} shutdown.
+        \item Headless fakes in \texttt{tests/fakes/}: \texttt{SyntheticVideoCapture} (1080p60 NV12 color bars + frame counter) and \texttt{SyntheticAudioCapture} (48 kHz stereo sine wave).
+    \end{itemize}
+    \item \textbf{Verification \& Exit Gate:}
+    \begin{itemize}
+        \item \texttt{unit}: Ring-buffer wrap-around, drop counters, RAII cleanup on dropped frames, coordinator start/stop/restart.
+        \item \texttt{sanitizer}: 100,000+ push/pop stress test passes cleanly under both \texttt{linux-asan} (ASan+UBSan) and \texttt{linux-tsan} (TSan).
+    \end{itemize}
+\end{itemize}
+
+\subsection{Phase 2: Encoding Engine \& Runtime GPU Probing}
+\textbf{Objective:} Build \texttt{FFmpegVideoEncoder}, \texttt{HardwareProber}, and \texttt{OpusAudioEncoder} enforcing strict HLD low-latency bitstream constraints.
+\begin{itemize}
+    \item \textbf{Deliverables:}
+    \begin{itemize}
+        \item \texttt{HardwareProber}: Dynamically probes \texttt{h264\_nvenc} $\rightarrow$ \texttt{h264\_vaapi} (Linux) / \texttt{h264\_amf} / \texttt{h264\_qsv} (Windows) $\rightarrow$ \texttt{libx264} without hard-linking proprietary GPU libraries. Gracefully disables unsupported NVENC flags on older GPUs.
+        \item \texttt{FFmpegVideoEncoder}: Enforces NV12 4:2:0, Constrained Baseline/Main, \texttt{bf=0}, \texttt{rc-lookahead=0}, CBR 15--20 Mbps, single-frame VBV (\texttt{bufsize = bitrate / 60}), infinite GOP, and on-demand \texttt{RequestKeyframe()}.
+        \item \texttt{OpusAudioEncoder}: 48 kHz stereo, 128 kbps, 10--20 ms frames, \texttt{OPUS\_APPLICATION\_RESTRICTED\_LOWDELAY}.
+    \end{itemize}
+    \item \textbf{Verification \& Exit Gate:}
+    \begin{itemize}
+        \item \texttt{unit}: Parameter builder assertions (\texttt{max\_b\_frames == 0}, VBV math, mocked probe fallback order).
+        \item \texttt{integration}: Encode 120 synthetic 1080p60 frames; assert Annex-B SPS/PPS before IDR, \textbf{zero B-slices}, immediate IDR on \texttt{RequestKeyframe()}, and PSNR/audio round-trip fidelity.
+        \item \texttt{hil}: Local HW encoder achieves p95 encode time $\le$ 6.0 ms; ASan reports zero \texttt{AVFrame}/\texttt{AVPacket} leaks.
+    \end{itemize}
+\end{itemize}
+
+\subsection{Phase 3: WebRTC Transport, Signaling \& Vanilla Web Client}
+\textbf{Objective:} Stream synthetic 1080p60 video + Opus audio end-to-end into a browser via \texttt{libdatachannel} before introducing OS capture complexity.
+\begin{itemize}
+    \item \textbf{Deliverables:}
+    \begin{itemize}
+        \item Embedded HTTP + WebSocket signaling server serving \texttt{web/} and exchanging SDP Offer/Answer + Trickle ICE.
+        \item \texttt{WebRtcTransport}: H.264 RTP packetizer (90 kHz), Opus RTP packetizer (48 kHz), RTCP PLI callback wired to \texttt{IVideoEncoder::RequestKeyframe()}, and a reserved unordered/unreliable \texttt{DataChannel} hook for v2 input.
+        \item Vanilla HTML5/JS client (\texttt{web/index.html}, \texttt{web/app.js}) with full-screen \texttt{<video autoplay playsinline>}, auto-reconnect, and optional metrics HUD.
+    \end{itemize}
+    \item \textbf{Verification \& Exit Gate:}
+    \begin{itemize}
+        \item \texttt{unit}: Signaling JSON state machine, malformed SDP rejection, RTP timestamp rollover.
+        \item \texttt{integration}: In-process \texttt{libdatachannel} sender $\leftrightarrow$ receiver loopback over \texttt{127.0.0.1} verifying PLI-triggered IDR recovery within 2 frames.
+        \item \texttt{e2e}: Playwright headless Chromium connects to live daemon, asserts \texttt{iceConnectionState === "connected"}, \texttt{framesDecoded >= 60} in 2 s, active audio track, and zero console errors.
+    \end{itemize}
+\end{itemize}
+
+\subsection{Phase 4: Linux Capture Adapter (Portal + PipeWire DMA-BUF + Audio)}
+\textbf{Objective:} Replace synthetic sources on Linux with zero-copy Wayland screen capture and PipeWire monitor audio portable across Arch/CachyOS, Fedora, and Ubuntu.
+\begin{itemize}
+    \item \textbf{Deliverables:}
+    \begin{itemize}
+        \item \texttt{XdgPortalSession}: D-Bus \texttt{ScreenCast} integration with \texttt{DisplayTarget} selection and restore-token persistence.
+        \item \texttt{PipeWireVideoCapture}: Negotiates DMA-BUF with modifier discovery (\texttt{SPA\_POD\_PROP\_FLAG\_DONT\_FIXATE}), wraps FDs into \texttt{GpuFrame} (\texttt{AV\_PIX\_FMT\_DRM\_PRIME} $\rightarrow$ VA-API/NVENC), with automatic fallback to \texttt{MemFd}/SHM if a driver rejects the modifier.
+        \item \texttt{PipeWireAudioCapture}: Default monitor sink at 48 kHz stereo, 10 ms quantum (480 samples).
+    \end{itemize}
+    \item \textbf{Verification \& Exit Gate:}
+    \begin{itemize}
+        \item \texttt{unit}: SPA modifier parser, restore-token persistence, \texttt{DMA\_BUF} $\rightarrow$ \texttt{SHM} fallback state transitions.
+        \item \texttt{integration}: Headless PipeWire null-sink audio loopback test verifying 48 kHz PCM timing.
+        \item \texttt{hil}: Live desktop capture confirms \texttt{zero\_copy\_frames > 0}, clean \texttt{--force-shm} fallback, and flat FD count across 5 start/stop cycles.
+    \end{itemize}
+\end{itemize}
+
+\subsection{Phase 5: Telemetry (\texttt{/metrics}), Failure Recovery \& Spec Benchmarking}
+\textbf{Objective:} Instrument all pipeline stages against the HLD latency budget (23.5--40.5 ms) and harden failure modes prior to Windows porting.
+\begin{itemize}
+    \item \textbf{Deliverables:}
+    \begin{itemize}
+        \item \texttt{/metrics} HTTP JSON endpoint exposing p50/p95/p99 \texttt{capture\_ms}, \texttt{encode\_ms}, \texttt{packetize\_ms}, dropped frames, bitrate, active encoder, zero-copy status, and PLI/IDR counts.
+        \item Failure-mode mitigations: adaptive bitrate step-down on RTCP congestion, automatic encoder re-init on GPU reset, and client reconnect without restarting the capture portal.
+        \item Automated soak and latency benchmark script (\texttt{tests/e2e/benchmark\_latency.py}).
+    \end{itemize}
+    \item \textbf{Verification \& Exit Gate:}
+    \begin{itemize}
+        \item \texttt{unit}: Bitrate controller hysteresis and histogram accuracy.
+        \item \texttt{integration}: 5\% packet-loss fault injection verifies bitrate adaptation and PLI recovery without stalling.
+        \item \texttt{e2e}: 30-minute soak test asserts RSS memory variance $<$ 5\%, dropped frames $<$ 1\%, and stage latencies within HLD budget.
+    \end{itemize}
+\end{itemize}
+
+\subsection{Phase 6: Windows Capture Adapter (DXGI + WASAPI + D3D11 HW Encode)}
+\textbf{Objective:} Deliver Windows 10/11 parity with zero changes to the shared core or WebRTC transport.
+\begin{itemize}
+    \item \textbf{Deliverables:}
+    \begin{itemize}
+        \item \texttt{DxgiVideoCapture}: \texttt{IDXGIOutputDuplication} bound to \texttt{DisplayTarget}, outputting zero-copy \texttt{ID3D11Texture2D} into FFmpeg \texttt{AV\_PIX\_FMT\_D3D11}. Transparently recovers from \texttt{DXGI\_ERROR\_ACCESS\_LOST} (UAC/fullscreen/mode switch) with exponential backoff.
+        \item \texttt{WasapiAudioCapture}: Event-driven WASAPI loopback at 48 kHz stereo with automatic resampling if system device is 44.1 kHz.
+    \end{itemize}
+    \item \textbf{Verification \& Exit Gate:}
+    \begin{itemize}
+        \item \texttt{unit}: \texttt{DisplayTarget} enumeration, WASAPI resampler, mocked \texttt{ACCESS\_LOST} recovery state machine.
+        \item \texttt{integration}: Shared Phases 1--3 test suites pass under \texttt{ctest --preset windows-msvc-debug}.
+        \item \texttt{hil}: Live Windows game test confirms alt-tab/UAC recovery, D3D11 encode $\le$ 6 ms, and LG webOS playback parity.
+    \end{itemize}
+\end{itemize}
+
+\subsection{Phase 7: Cross-Distro Packaging \& Release Hardening}
+\textbf{Objective:} Ship portable native binaries across Linux distros (Ubuntu LTS, Fedora, Arch/CachyOS) and Windows with automated CI.
+\begin{itemize}
+    \item \textbf{Deliverables:}
+    \begin{itemize}
+        \item Linux AppImage (built against an older \texttt{glibc} base) or Flatpak manifest with Portal/PipeWire permissions.
+        \item Windows portable ZIP/EXE bundling required FFmpeg DLLs.
+        \item GitHub Actions CI matrix running \texttt{unit}, \texttt{sanitizer}, \texttt{integration}, and \texttt{e2e} (Playwright) on every PR.
+    \end{itemize}
+    \item \textbf{Verification \& Exit Gate:}
+    \begin{itemize}
+        \item CI \texttt{readelf -d} check confirms zero hard-linked \texttt{libcuda} / \texttt{libnvidia-encode} dependencies.
+        \item AppImage smoke-tested on clean Ubuntu and Fedora environments.
+    \end{itemize}
+\end{itemize}
+
+\section{Phase Summary Matrix}
+
+\begin{table}[h!]
+\centering
+\small
+\begin{tabularx}{\textwidth}{l X l}
+\toprule
+\textbf{Phase} & \textbf{Primary Milestone} & \textbf{Required CTest Tiers} \\
+\midrule
+Phase 0 & LG webOS Spike + CMake/CTest Skeleton & Smoke \texttt{unit} + TV Manual \\
+Phase 1 & Core Interfaces, Clock, SPSC Ring Buffer & \texttt{unit}, \texttt{sanitizer} (ASan/TSan) \\
+Phase 2 & FFmpeg/Opus Encoders + Runtime HW Prober & \texttt{unit}, \texttt{integration}, \texttt{hil} \\
+Phase 3 & \texttt{libdatachannel} WebRTC + Vanilla Web UI & \texttt{unit}, \texttt{integration}, \texttt{e2e} \\
+Phase 4 & Linux Portal + PipeWire DMA-BUF/Audio & \texttt{unit}, \texttt{integration}, \texttt{hil} \\
+Phase 5 & \texttt{/metrics}, Fault Recovery, 30-Min Soak & \texttt{unit}, \texttt{integration}, \texttt{e2e} \\
+Phase 6 & Windows DXGI + WASAPI Parity & \texttt{unit}, \texttt{integration}, \texttt{hil} \\
+Phase 7 & AppImage/Flatpak, Windows ZIP, CI Matrix & All Tiers + Linkage Audit \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\end{document}

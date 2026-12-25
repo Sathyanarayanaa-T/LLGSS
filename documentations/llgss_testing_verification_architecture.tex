@@ -1,0 +1,145 @@
+\documentclass[11pt, a4paper]{article}
+\usepackage[a4paper, margin=2.2cm]{geometry}
+\usepackage{fontspec}
+\usepackage[english, bidi=basic, provide=*]{babel}
+\babelprovide[import, onchar=ids fonts]{english}
+\babelfont{rm}{Noto Sans}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{PrimaryBlue}{HTML}{1B365D}
+\definecolor{AccentTeal}{HTML}{006D77}
+\definecolor{CodeBg}{HTML}{F6F8FA}
+\definecolor{BorderGray}{HTML}{D0D7DE}
+
+\lstset{
+    basicstyle=\ttfamily\footnotesize,
+    backgroundcolor=\color{CodeBg},
+    frame=single,
+    rulecolor=\color{BorderGray},
+    breaklines=true,
+    columns=fullflexible,
+    keepspaces=true,
+    tabsize=2,
+    aboveskip=8pt,
+    belowskip=8pt
+}
+
+\setlength{\parskip}{5pt}
+\setlength{\parindent}{0pt}
+
+\begin{document}
+
+\begin{center}
+    {\LARGE\bfseries\color{PrimaryBlue} LLGSS Testing \& Verification Architecture}\\[6pt]
+    {\large Multi-Tier Automated Verification Strategy for Low-Latency C++20 Streaming}\\[10pt]
+\end{center}
+
+\begin{table}[h!]
+\centering
+\small
+\begin{tabularx}{\textwidth}{l X l X}
+\toprule
+\textbf{Document Type} & Test Architecture Spec & \textbf{Test Runner} & CTest (\texttt{CMakePresets.json}) \\
+\textbf{Frameworks} & GoogleTest/GMock, Playwright & \textbf{Sanitizers} & ASan, UBSan, TSan \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Verification Philosophy \& Headless Testability}
+
+Real-time multimedia daemons frequently fail to maintain test coverage because developers couple business logic to physical GPUs, display servers, and TVs. LLGSS prevents this by enforcing a \textbf{Headless-First Test Architecture}:
+
+\begin{itemize}
+    \item \textbf{Deterministic Test Seams:} Every OS capture interface (\texttt{IVideoCapture}, \texttt{IAudioCapture}) has a deterministic synthetic fake in \texttt{tests/fakes/}. The entire 4-thread pipeline, FFmpeg encoder, Opus encoder, and \texttt{libdatachannel} WebRTC transport run end-to-end in headless Linux/Windows CI without a monitor or GPU.
+    \item \textbf{Spec-Level Assertions:} Tests do not merely check ``no crash.'' They inspect raw H.264 Annex-B bitstreams, RTP packet timestamps, RTCP PLI recovery intervals, FD counts, and \texttt{/metrics} latency percentiles against the SLAs in \texttt{HLD.tex}.
+    \item \textbf{Cumulative Regression Gates:} Every PR executes all test tiers from the current and prior phases via CTest labels (\texttt{-L <tier>}).
+\end{itemize}
+
+\section{Five-Tier Verification Pyramid}
+
+\begin{table}[h!]
+\centering
+\small
+\begin{tabularx}{\textwidth}{l l l X}
+\toprule
+\textbf{Tier} & \textbf{CTest Label} & \textbf{Headless CI?} & \textbf{Scope, Tooling \& Verification Targets} \\
+\midrule
+\textbf{1. Unit} & \texttt{unit} & Yes (Linux/Win) & \textbf{GoogleTest + GoogleMock:} SPSC ring-buffer drop-on-full semantics, H.264 NAL parsing, SDP/ICE JSON state machine, Opus framing, bitrate hysteresis, config validation. \\
+\textbf{2. Concurrency \& Memory} & \texttt{sanitizer} & Yes (Linux) & \textbf{ASan + UBSan + TSan:} Zero data races on lock-free SPSC queues, zero \texttt{AVFrame}/\texttt{AVPacket}/FD leaks, clean \texttt{std::stop\_token} thread teardown. \\
+\textbf{3. Component Integration} & \texttt{integration} & Yes (Linux/Win) & \textbf{Real \texttt{libavcodec} + \texttt{libdatachannel} loopback + Synthetic Fakes:} Full 4-thread encode $\rightarrow$ RTP $\rightarrow$ loopback peer $\rightarrow$ decode; bitstream compliance (0 B-frames); RTCP PLI $\rightarrow$ IDR recovery. \\
+\textbf{4. Hardware-in-the-Loop} & \texttt{hil} & Local / Runner & \textbf{Live GPU + PipeWire/DXGI:} Runtime HW probing priority, zero-copy DMA-BUF/D3D11 handoff, modifier fallback to SHM, DXGI \texttt{ACCESS\_LOST} recovery, HW encode $\le$ 6 ms. \\
+\textbf{5. Spec, E2E \& Soak} & \texttt{e2e} & Partial (Playwright CI; LG TV manual) & \textbf{Playwright Chromium + \texttt{/metrics}:} Live browser WebRTC connection, 1080p60 sustained decode, 5\% packet-loss recovery, 30-min soak (RSS variance $<$ 5\%), LG webOS smoke checklist. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Synthetic Test Doubles (\texttt{tests/fakes/})}
+
+To enable deterministic CI verification of video quality, A/V sync, and glass-to-glass latency, \texttt{tests/fakes/} provides two production-grade test doubles:
+\begin{itemize}
+    \item \textbf{\texttt{SyntheticVideoCapture}:} Emits 1920$\times$1080 NV12 frames at exact 16.67 ms intervals (60 FPS) using the shared monotonic clock. Each frame renders SMPTE-style color bars plus a high-contrast binary barcode encoding the 32-bit \texttt{frame\_id} and capture timestamp \texttt{pts\_us} in the top-left corner, allowing automated E2E latency and frame-drop measurement.
+    \item \textbf{\texttt{SyntheticAudioCapture}:} Emits 48 kHz stereo PCM blocks (480 samples / 10 ms) containing a phase-continuous 440 Hz sine wave, enabling FFT/frequency-integrity verification after Opus encode $\rightarrow$ RTP $\rightarrow$ decode.
+\end{itemize}
+
+\section{HLD Spec-to-Test Traceability Matrix}
+
+Every non-functional requirement and failure mode in \texttt{HLD.tex} maps to an automated assertion:
+
+\begin{table}[h!]
+\centering
+\small
+\begin{tabularx}{\textwidth}{l l X}
+\toprule
+\textbf{HLD Requirement} & \textbf{Test Tier} & \textbf{Automated Verification Method} \\
+\midrule
+Zero B-Frames (\texttt{bf=0}) & \texttt{integration} & Parse Annex-B H.264 NAL units from \texttt{EncodedPacket}; assert zero B-slice headers across 120-frame sequence. \\
+Infinite GOP + PLI IDR & \texttt{integration} & Inject RTCP PLI on loopback peer; assert next emitted packet has \texttt{is\_keyframe == true} and contains SPS/PPS + IDR NALU. \\
+Drop Frames Over Buffering & \texttt{unit}, \texttt{sanitizer} & Stall consumer thread in SPSC test; verify producer never blocks, queue depth stays $\le$ 2, and dropped frames invoke RAII deleters. \\
+Zero-Copy VRAM Path & \texttt{hil} & Query \texttt{/metrics} during live PipeWire/DXGI capture; assert \texttt{zero\_copy\_frames > 0} and \texttt{encode\_ms\_p95 <= 6.0}. \\
+No Proprietary Hard-Links & \texttt{unit} / CI & Run \texttt{readelf -d llgss} in CI; assert \texttt{libcuda} and \texttt{libnvidia-encode} are absent from \texttt{DT\_NEEDED}. \\
+DXGI \texttt{ACCESS\_LOST} & \texttt{unit}, \texttt{hil} & Mock \texttt{AcquireNextFrame} returning \texttt{DXGI\_ERROR\_ACCESS\_LOST}; assert re-init succeeds within backoff window. \\
+30-Min Stability / No Leaks & \texttt{e2e} & Run 30-min synthetic stream into Playwright Chromium; assert RSS growth $<$ 5\%, dropped frames $<$ 1\%, 0 crashes. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{CMake Presets \& Mandatory Agent Commands}
+
+All test tiers are invoked uniformly through \texttt{CMakePresets.json} so IDE coding agents and GitHub Actions execute identical commands:
+
+\begin{lstlisting}[language=bash, caption={Standard Verification Commands for Agents and CI}]
+# 1. Build & run Unit + Integration tests (Debug)
+cmake --preset linux-debug && cmake --build --preset linux-debug
+ctest --preset linux-debug -L "unit|integration" --output-on-failure
+
+# 2. Run Memory & Thread Sanitizers (ASan/UBSan + TSan)
+cmake --preset linux-asan && cmake --build --preset linux-asan
+ctest --preset linux-asan -L "unit|sanitizer" --output-on-failure
+
+cmake --preset linux-tsan && cmake --build --preset linux-tsan
+ctest --preset linux-tsan -L "unit|sanitizer" --output-on-failure
+
+# 3. Run Automated Browser E2E Suite (Phase 3+)
+ctest --preset linux-debug -L "e2e" --output-on-failure
+
+# 4. Run Local Hardware-in-the-Loop Tests (Manual / Dev Machine)
+ctest --preset linux-release -L "hil" --output-on-failure
+\end{lstlisting}
+
+\section{LG webOS Manual Verification Checklist (Phase 0 \& Release)}
+
+Because LG webOS TV browsers cannot be emulated in headless Linux CI, maintain a repeatable 5-minute smoke checklist executed at Phase 0, Phase 3, Phase 4, and Phase 6:
+\begin{enumerate}
+    \item \textbf{Signaling \& TLS:} Open host LAN URL in LG webOS browser; verify WebSocket connects without TLS certificate rejection.
+    \item \textbf{Video Decode:} Confirm 1080p60 stream renders smoothly in \texttt{<video>} with Game Mode enabled and no macroblocking.
+    \item \textbf{Audio Sync:} Confirm 48 kHz stereo Opus audio plays without crackling or progressive A/V drift over 5 minutes.
+    \item \textbf{Recovery:} Toggle TV Wi-Fi or reload page; verify host cleans up old peer session and reconnects cleanly without restarting the daemon.
+    \item \textbf{Latency Check:} Point phone camera (120/240 FPS) at PC monitor and LG TV displaying the frame-counter overlay; confirm glass-to-glass delta $\le$ 40 ms.
+\end{enumerate}
+
+\end{document}
