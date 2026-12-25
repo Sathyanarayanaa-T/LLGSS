@@ -1,0 +1,8 @@
+# Narrowly scoped TSan suppressions for known upstream third-party issues.
+#
+# libdatachannel v0.25.0: include/rtc/utils.hpp synchronized_stored_callback
+# declares a custom destructor without `using synchronized_callback::operator=;`
+# so `closedCallback = nullptr` in Channel::resetCallbacks() constructs a temp
+# and invokes the implicitly-generated copy-assignment operator without locking
+# `mutex`, racing with PeerConnection::closeTracks() -> triggerClosed().
+race:rtc::synchronized_stored_callback

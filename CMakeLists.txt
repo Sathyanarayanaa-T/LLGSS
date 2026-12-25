@@ -1,0 +1,238 @@
+cmake_minimum_required(VERSION 3.24)
+
+# Guard older transitive FetchContent subprojects under CMake 4.x.
+if(NOT DEFINED CMAKE_POLICY_VERSION_MINIMUM)
+    set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
+endif()
+
+project(llgss
+    VERSION 0.1.0
+    DESCRIPTION "Low-Latency Game Streaming Service (C++20 WebRTC host daemon)"
+    LANGUAGES CXX
+)
+
+# ------------------------------------------------------------------------------
+# Language & global compiler settings
+# ------------------------------------------------------------------------------
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(MSVC)
+    add_compile_options(/utf-8 /Zc:__cplusplus /permissive-)
+endif()
+
+# ------------------------------------------------------------------------------
+# Options
+# ------------------------------------------------------------------------------
+option(LLGSS_BUILD_TESTS "Build LLGSS GoogleTest suites" ON)
+option(LLGSS_BUILD_SPIKES "Build standalone validation spikes" ON)
+option(LLGSS_ENABLE_ASAN "Enable AddressSanitizer" OFF)
+option(LLGSS_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer" OFF)
+option(LLGSS_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
+
+if(LLGSS_ENABLE_TSAN AND (LLGSS_ENABLE_ASAN OR LLGSS_ENABLE_UBSAN))
+    message(FATAL_ERROR "TSan cannot be combined with ASan or UBSan")
+endif()
+
+# ------------------------------------------------------------------------------
+# Sanitizers (applied to LLGSS targets; keep clean separation from third-party)
+# ------------------------------------------------------------------------------
+add_library(llgss_warnings INTERFACE)
+add_library(llgss_sanitizers INTERFACE)
+
+if(MSVC)
+    target_compile_options(llgss_warnings INTERFACE /W4)
+else()
+    target_compile_options(llgss_warnings INTERFACE -Wall -Wextra -Wpedantic)
+endif()
+
+set(_llgss_san_flags "")
+if(LLGSS_ENABLE_ASAN)
+    list(APPEND _llgss_san_flags -fsanitize=address -fno-omit-frame-pointer)
+endif()
+if(LLGSS_ENABLE_UBSAN)
+    list(APPEND _llgss_san_flags -fsanitize=undefined -fno-omit-frame-pointer)
+endif()
+if(LLGSS_ENABLE_TSAN)
+    list(APPEND _llgss_san_flags -fsanitize=thread -fno-omit-frame-pointer)
+endif()
+
+if(_llgss_san_flags AND NOT MSVC)
+    # Apply to LLGSS targets cleanly; pass linker flags so sanitizer runtimes link.
+    target_compile_options(llgss_sanitizers INTERFACE ${_llgss_san_flags})
+    target_link_options(llgss_sanitizers INTERFACE ${_llgss_san_flags})
+    # Also instrument FetchContent targets under TSan/ASan so cross-boundary std::mutex/allocs stay clean.
+    add_compile_options(${_llgss_san_flags})
+    add_link_options(${_llgss_san_flags})
+endif()
+
+# ------------------------------------------------------------------------------
+# Dependencies: FetchContent (libdatachannel, GoogleTest)
+# ------------------------------------------------------------------------------
+include(FetchContent)
+
+# libdatachannel (WebRTC UDP/SRTP + WebSocket stack, no monolithic libwebrtc)
+set(NO_EXAMPLES ON CACHE BOOL "" FORCE)
+set(NO_TESTS ON CACHE BOOL "" FORCE)
+set(NO_MEDIA OFF CACHE BOOL "" FORCE)
+set(NO_WEBSOCKET OFF CACHE BOOL "" FORCE)
+set(USE_GNUTLS OFF CACHE BOOL "" FORCE)
+set(USE_NICE OFF CACHE BOOL "" FORCE)
+set(PREFER_SYSTEM_LIB OFF CACHE BOOL "" FORCE)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+
+FetchContent_Declare(
+    libdatachannel
+    GIT_REPOSITORY https://github.com/paullouisageneau/libdatachannel.git
+    GIT_TAG v0.25.0
+    GIT_SHALLOW TRUE
+    GIT_SUBMODULES_RECURSE TRUE
+)
+FetchContent_MakeAvailable(libdatachannel)
+
+if(LLGSS_BUILD_TESTS)
+    include(CTest)
+    enable_testing()
+
+    set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+    set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+    set(BUILD_GMOCK ON CACHE BOOL "" FORCE)
+
+    FetchContent_Declare(
+        googletest
+        GIT_REPOSITORY https://github.com/google/googletest.git
+        GIT_TAG v1.18.0
+        GIT_SHALLOW TRUE
+    )
+    FetchContent_MakeAvailable(googletest)
+    include(GoogleTest)
+endif()
+
+# ------------------------------------------------------------------------------
+# Dependencies: FFmpeg, Opus, OpenSSL, PipeWire (pkg-config / dynamic-load safe)
+# Never hard-link libcuda or libnvidia-encode anywhere in LLGSS.
+# ------------------------------------------------------------------------------
+find_package(Threads REQUIRED)
+find_package(OpenSSL REQUIRED)
+
+add_library(llgss_ffmpeg INTERFACE)
+add_library(llgss_opus INTERFACE)
+add_library(llgss_pipewire_headers INTERFACE)
+
+if(NOT WIN32)
+    find_package(PkgConfig REQUIRED)
+
+    pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
+        libavcodec
+        libavutil
+        libswscale
+        libswresample
+    )
+    target_link_libraries(llgss_ffmpeg INTERFACE PkgConfig::FFMPEG)
+
+    pkg_check_modules(OPUS REQUIRED IMPORTED_TARGET opus)
+    target_link_libraries(llgss_opus INTERFACE PkgConfig::OPUS)
+
+    # PipeWire is exposed as headers-only here; platform adapters load dynamically
+    # or link strictly inside src/platform/linux/ (never leaking into src/core/).
+    pkg_check_modules(PIPEWIRE QUIET libpipewire-0.3 libspa-0.2)
+    if(PIPEWIRE_FOUND)
+        target_include_directories(llgss_pipewire_headers SYSTEM INTERFACE ${PIPEWIRE_INCLUDE_DIRS})
+        target_compile_definitions(llgss_pipewire_headers INTERFACE LLGSS_HAS_PIPEWIRE=1)
+    else()
+        target_compile_definitions(llgss_pipewire_headers INTERFACE LLGSS_HAS_PIPEWIRE=0)
+    endif()
+else()
+    # Windows discovery via FFMPEG_ROOT / OPUS_ROOT / pkg-config (e.g. vcpkg).
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(FFMPEG QUIET IMPORTED_TARGET libavcodec libavutil libswscale libswresample)
+        pkg_check_modules(OPUS QUIET IMPORTED_TARGET opus)
+    endif()
+
+    if(TARGET PkgConfig::FFMPEG)
+        target_link_libraries(llgss_ffmpeg INTERFACE PkgConfig::FFMPEG)
+    else()
+        find_path(FFMPEG_INCLUDE_DIR libavcodec/avcodec.h HINTS "$ENV{FFMPEG_ROOT}/include" "${FFMPEG_ROOT}/include")
+        find_library(AVCODEC_LIB NAMES avcodec HINTS "$ENV{FFMPEG_ROOT}/lib" "${FFMPEG_ROOT}/lib")
+        find_library(AVUTIL_LIB NAMES avutil HINTS "$ENV{FFMPEG_ROOT}/lib" "${FFMPEG_ROOT}/lib")
+        find_library(SWSCALE_LIB NAMES swscale HINTS "$ENV{FFMPEG_ROOT}/lib" "${FFMPEG_ROOT}/lib")
+        find_library(SWRESAMPLE_LIB NAMES swresample HINTS "$ENV{FFMPEG_ROOT}/lib" "${FFMPEG_ROOT}/lib")
+        if(NOT FFMPEG_INCLUDE_DIR OR NOT AVCODEC_LIB OR NOT AVUTIL_LIB)
+            message(FATAL_ERROR "FFmpeg libraries not found. Set FFMPEG_ROOT or install via vcpkg.")
+        endif()
+        target_include_directories(llgss_ffmpeg SYSTEM INTERFACE ${FFMPEG_INCLUDE_DIR})
+        target_link_libraries(llgss_ffmpeg INTERFACE ${AVCODEC_LIB} ${AVUTIL_LIB} ${SWSCALE_LIB} ${SWRESAMPLE_LIB})
+    endif()
+
+    if(TARGET PkgConfig::OPUS)
+        target_link_libraries(llgss_opus INTERFACE PkgConfig::OPUS)
+    else()
+        find_path(OPUS_INCLUDE_DIR opus/opus.h HINTS "$ENV{OPUS_ROOT}/include" "${OPUS_ROOT}/include")
+        find_library(OPUS_LIB NAMES opus HINTS "$ENV{OPUS_ROOT}/lib" "${OPUS_ROOT}/lib")
+        if(NOT OPUS_INCLUDE_DIR OR NOT OPUS_LIB)
+            message(FATAL_ERROR "libopus not found. Set OPUS_ROOT or install via vcpkg.")
+        endif()
+        target_include_directories(llgss_opus SYSTEM INTERFACE ${OPUS_INCLUDE_DIR})
+        target_link_libraries(llgss_opus INTERFACE ${OPUS_LIB})
+    endif()
+endif()
+
+# Shared dependency bundle for LLGSS daemon and smoke tests.
+add_library(llgss_media_deps INTERFACE)
+target_link_libraries(llgss_media_deps INTERFACE
+    LibDataChannel::LibDataChannel
+    llgss_ffmpeg
+    llgss_opus
+    OpenSSL::SSL
+    OpenSSL::Crypto
+    Threads::Threads
+)
+
+# ------------------------------------------------------------------------------
+# Phase 0 daemon stub executable (replaced incrementally in Phases 1–5)
+# ------------------------------------------------------------------------------
+add_executable(llgss src/main.cpp)
+target_link_libraries(llgss PRIVATE
+    llgss_media_deps
+    llgss_warnings
+    llgss_sanitizers
+)
+
+# ------------------------------------------------------------------------------
+# Phase 0 standalone LG webOS WebRTC validation spike
+# ------------------------------------------------------------------------------
+if(LLGSS_BUILD_SPIKES AND NOT WIN32)
+    add_subdirectory(spikes/webos_webrtc_probe)
+endif()
+
+# ------------------------------------------------------------------------------
+# Tests
+# ------------------------------------------------------------------------------
+if(LLGSS_BUILD_TESTS)
+    add_executable(llgss_smoke_tests tests/unit/test_phase0_smoke.cpp)
+    target_link_libraries(llgss_smoke_tests PRIVATE
+        llgss_media_deps
+        llgss_warnings
+        llgss_sanitizers
+        GTest::gtest_main
+    )
+    gtest_discover_tests(llgss_smoke_tests
+        PROPERTIES LABELS "unit;sanitizer"
+    )
+
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        find_program(READELF_EXECUTABLE readelf)
+        if(READELF_EXECUTABLE)
+            add_test(
+                NAME llgss_linkage_audit
+                COMMAND ${CMAKE_COMMAND}
+                    -DREADELF=${READELF_EXECUTABLE}
+                    -DBINARY=$<TARGET_FILE:llgss>
+                    -P ${CMAKE_SOURCE_DIR}/cmake/CheckNoProprietaryLinkage.cmake
+            )
+            set_tests_properties(llgss_linkage_audit PROPERTIES LABELS "unit")
+        endif()
+    endif()
+endif()
