@@ -322,7 +322,7 @@ endif()
 # ------------------------------------------------------------------------------
 add_executable(llgss src/main.cpp)
 target_compile_definitions(llgss PRIVATE
-    LLGSS_DEFAULT_WEB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/web"
+    LLGSS_DEFAULT_WEB_DIR="web"
     LLGSS_ENABLE_SYNTHETIC_MODE=$<IF:$<BOOL:${LLGSS_ENABLE_SYNTHETIC_MODE}>,1,0>
     LLGSS_HAS_LINUX_CAPTURE=$<IF:$<BOOL:${LLGSS_HAS_LINUX_CAPTURE}>,1,0>
 )

@@ -42,6 +42,32 @@ void OnSignal(int) {
     g_stop_requested.store(true, std::memory_order_release);
 }
 
+std::filesystem::path ResolveDefaultWebDir(const char* argv0) {
+    std::error_code ec;
+    const std::filesystem::path cwd_web = std::filesystem::path("web");
+    if (std::filesystem::is_directory(cwd_web, ec)) {
+        return cwd_web;
+    }
+    if (argv0 != nullptr && argv0[0] != '\0') {
+        const auto exe_path = std::filesystem::weakly_canonical(std::filesystem::path(argv0), ec);
+        if (!ec && exe_path.has_parent_path()) {
+            const auto exe_dir = exe_path.parent_path();
+            const std::filesystem::path candidates[] = {
+                exe_dir / "web",
+                exe_dir / ".." / "share" / "llgss" / "web",
+                exe_dir / ".." / ".." / "web",
+            };
+            for (const auto& candidate : candidates) {
+                ec.clear();
+                if (std::filesystem::is_directory(candidate, ec)) {
+                    return std::filesystem::weakly_canonical(candidate, ec);
+                }
+            }
+        }
+    }
+    return std::filesystem::path(LLGSS_DEFAULT_WEB_DIR);
+}
+
 struct DaemonOptions {
     bool synthetic = false;
     bool enable_http = true;
@@ -50,7 +76,7 @@ struct DaemonOptions {
     bool force_shm = false;
     bool no_audio = false;
     std::string bind_address = "0.0.0.0";
-    std::filesystem::path web_dir = LLGSS_DEFAULT_WEB_DIR;
+    std::filesystem::path web_dir;
     std::filesystem::path portal_token_path;
     std::string audio_target;
     llgss::core::NetworkConfig network{};
@@ -412,6 +438,7 @@ int RunServerLoop(const DaemonOptions& opts,
 
 int main(int argc, char* argv[]) {
     DaemonOptions opts;
+    opts.web_dir = ResolveDefaultWebDir(argc > 0 ? argv[0] : nullptr);
     if (!ParseArgs(argc, argv, opts)) {
         PrintUsage(argv[0]);
         return 1;

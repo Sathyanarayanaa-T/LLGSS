@@ -6,7 +6,7 @@
 **LLGSS (Low-Latency Game Streaming Service)**: Self-hosted **C++20** daemon capturing 1080p60 video + 48 kHz stereo audio on Linux/Windows and streaming over LAN to an **LG webOS TV browser** via **WebRTC** (<40 ms glass-to-glass latency target, Game Mode).
 
 - **Remote:** `git@github.com:Sathyanarayanaa-T/LLGSS.git` (`origin`, branch `master`)
-- **Workspace:** `/home/envee/Project/side_projects/streamer`
+- **Workspace:** repository root (run commands from the cloned `LLGSS/` directory)
 - **Stage:** Phase 4 implemented on branch `phase-4-linux-capture-adapter` (ready to review/commit/PR before Phase 5).
 
 ## File Map (Read On Demand)
@@ -58,7 +58,7 @@
 - Verify zero hard-linked proprietary GPU libraries (`readelf -d` has no `libcuda`/`libnvidia-encode`).
 
 ## Tooling & Environment Gotchas
-- **LaTeX compiler:** `tectonic` at `/home/envee/.local/bin/tectonic` (only installed TeX engine). `tex_to_pdf.py` patches LuaTeX-only `babel` directives in a temp copy so `tectonic` succeeds.
+- **LaTeX compiler:** `tectonic` on `PATH` (typically `~/.local/bin/tectonic`). `tex_to_pdf.py` patches LuaTeX-only `babel` directives in a temp copy so `tectonic` succeeds.
 - **Rebuild PDFs:** `python3 documentations/code/tex_to_pdf.py` after editing any `.tex` file.
 - **Git SSH:** Remote pushes/fetches require network access outside strict sandboxes.
 - **Dependencies:** `libopus` pkg-config module is `opus`; `libdatachannel` uses `PREFER_SYSTEM_LIB=OFF` (bundled `plog`/`usrsctp`/`libjuice`/`libsrtp`). OpenSSL 4.x returns `const X509_NAME*` from `X509_get_subject_name()`.
@@ -66,7 +66,7 @@
 - **TSan (`libdatachannel` v0.25.0):** `synchronized_stored_callback` lacks `using synchronized_callback::operator=;`, suppressed narrowly in `cmake/tsan_suppressions.txt`. In live DTLS+SCTP loopback (`WebRtcLoopbackTest`), uninstrumented OpenSSL 4.x (`libcrypto.so.4+0x233b37`) and bundled `usrsctp` (`deps/usrsctp/usrsctplib/netinet/*`) also trigger upstream TSan reports — zero races in LLGSS code; do NOT broaden `cmake/tsan_suppressions.txt` silently.
 - **`libjuice` loopback:** `libdatachannel` skips `127.0.0.1` unless `rtc::Configuration::bindAddress = "127.0.0.1"` is explicitly set (`SignalingServer` forwards non-`0.0.0.0` `--bind` into `WebRtcTransportConfig::bind_address`).
 - **E2E (`Playwright`):** Chromium exists at `/usr/bin/chromium`, but Python `playwright` is not installed (`llgss_e2e_webrtc` returns exit `77` / `Skipped`).
-- **Linux capture deps / sandbox:** `libpipewire-0.3` 1.6.12, `libspa-0.2` 0.2, `libsystemd` 262 (`sd-bus`), `libdrm` 2.4.134. Build SPA pods with `spa_pod_builder_push_choice` (no C99 compound literals under `-Wpedantic`). Allow `framerate` `min=0/1` (Wayland portals emit variable `0/1`). Audio needs sample-accurate `pts_us` + burst headroom (`kAudioQueueCapacity=12`, `kMaxPendingAudioFrames=16`) for 1024–2048 sample quanta; client sets `playoutDelayHint`/`jitterBufferTarget=0`. `FFmpegVideoEncoder` imports `AV_PIX_FMT_DRM_PRIME` -> `h264_vaapi` (`libavutil/hwcontext_drm.h` under `#ifdef __linux__`); `h264_nvenc`/`libx264` trigger SHM fallback. In sandboxes `/run/user/1000` is unmounted, so `llgss_pipewire_audio_loopback` & `llgss_linux_capture_hil` skip (exit `77`).
+- **Linux capture deps / sandbox:** `libpipewire-0.3` 1.6.12, `libspa-0.2` 0.2, `libsystemd` 262 (`sd-bus`), `libdrm` 2.4.134. Build SPA pods with `spa_pod_builder_push_choice` (no C99 compound literals under `-Wpedantic`). Allow `framerate` `min=0/1` (Wayland portals emit variable `0/1`). Audio needs sample-accurate `pts_us` + burst headroom (`kAudioQueueCapacity=12`, `kMaxPendingAudioFrames=16`) for 1024–2048 sample quanta; client sets `playoutDelayHint`/`jitterBufferTarget=0`. `FFmpegVideoEncoder` imports `AV_PIX_FMT_DRM_PRIME` -> `h264_vaapi` (`libavutil/hwcontext_drm.h` under `#ifdef __linux__`); `h264_nvenc`/`libx264` trigger SHM fallback. In sandboxes `$XDG_RUNTIME_DIR` (`/run/user/$UID`) is unmounted, so `llgss_pipewire_audio_loopback` & `llgss_linux_capture_hil` skip (exit `77`).
 - **Firewall (`ufw`):** Active on dev host; use `scripts/linux/llgss-firewall.sh` (or `run-with-firewall.sh`) to open/close `LLGSS-MANAGED` LAN-only rules for `8080`/`8443` TCP and `50000:50031` UDP. Never run `sudo` inside the C++ daemon.
 
 ## Progress Log

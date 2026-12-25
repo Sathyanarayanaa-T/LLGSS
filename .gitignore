@@ -19,6 +19,11 @@ documentations/*.fls
 documentations/*.fdb_latexmk
 documentations/*.synctex.gz
 
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
 # IDE / OS
 .vscode/
 .idea/
