@@ -191,10 +191,25 @@ target_link_libraries(llgss_media_deps INTERFACE
 )
 
 # ------------------------------------------------------------------------------
-# Phase 0 daemon stub executable (replaced incrementally in Phases 1–5)
+# Phase 1 shared platform-agnostic core library
+# ------------------------------------------------------------------------------
+add_library(llgss_core STATIC
+    src/core/pipeline_coordinator.cpp
+)
+target_include_directories(llgss_core
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(llgss_core
+    PUBLIC Threads::Threads
+    PRIVATE llgss_warnings llgss_sanitizers
+)
+
+# ------------------------------------------------------------------------------
+# Daemon stub executable (replaced incrementally in Phases 2–5)
 # ------------------------------------------------------------------------------
 add_executable(llgss src/main.cpp)
 target_link_libraries(llgss PRIVATE
+    llgss_core
     llgss_media_deps
     llgss_warnings
     llgss_sanitizers
@@ -211,6 +226,18 @@ endif()
 # Tests
 # ------------------------------------------------------------------------------
 if(LLGSS_BUILD_TESTS)
+    add_library(llgss_test_fakes STATIC
+        tests/fakes/synthetic_video_capture.cpp
+        tests/fakes/synthetic_audio_capture.cpp
+    )
+    target_include_directories(llgss_test_fakes
+        PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tests
+    )
+    target_link_libraries(llgss_test_fakes
+        PUBLIC llgss_core
+        PRIVATE llgss_warnings llgss_sanitizers
+    )
+
     add_executable(llgss_smoke_tests tests/unit/test_phase0_smoke.cpp)
     target_link_libraries(llgss_smoke_tests PRIVATE
         llgss_media_deps
@@ -219,6 +246,23 @@ if(LLGSS_BUILD_TESTS)
         GTest::gtest_main
     )
     gtest_discover_tests(llgss_smoke_tests
+        PROPERTIES LABELS "unit;sanitizer"
+    )
+
+    add_executable(llgss_core_tests
+        tests/unit/test_spsc_ring_buffer.cpp
+        tests/unit/test_pipeline_coordinator.cpp
+        tests/unit/test_synthetic_fakes.cpp
+        tests/unit/test_network_config.cpp
+    )
+    target_link_libraries(llgss_core_tests PRIVATE
+        llgss_core
+        llgss_test_fakes
+        llgss_warnings
+        llgss_sanitizers
+        GTest::gtest_main
+    )
+    gtest_discover_tests(llgss_core_tests
         PROPERTIES LABELS "unit;sanitizer"
     )
 
