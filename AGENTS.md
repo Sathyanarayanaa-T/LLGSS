@@ -7,7 +7,7 @@
 
 - **Remote:** `git@github.com:Sathyanarayanaa-T/LLGSS.git` (`origin`, branch `master`)
 - **Workspace:** `/home/envee/Project/side_projects/streamer`
-- **Stage:** Phase 1 complete on branch `phase-1-core-pipeline` (all automated gates passed); ready to commit/PR before Phase 2.
+- **Stage:** Phase 2 complete on branch `phase-2-encoding-engine` (all automated + HIL gates passed); ready to review/commit/PR before Phase 3.
 
 ## File Map (Read On Demand)
 | Path | Purpose | When to read |
@@ -24,6 +24,7 @@
 | `cmake/tsan_suppressions.txt` | Narrow TSan suppression for upstream `libdatachannel` v0.25.0 race | Running `linux-tsan` |
 | `spikes/webos_webrtc_probe/` | Phase 0 standalone LG webOS HTTP/WS + self-signed HTTPS/WSS WebRTC probe | Re-testing TV browser compatibility |
 | `src/core/` | Shared C++20 clock, video/audio interfaces, `NetworkConfig`, `SpscRingBuffer`, `PipelineCoordinator` | Implementing codecs, transport, or platform adapters |
+| `src/codec/` | `h264_annexb`, `encoder_config`, `HardwareProber`, `FFmpegVideoEncoder`, `OpusAudioEncoder`, `ffmpeg_raii.hpp` | Tuning encoding, probing, or Phase 4/6 HW frames |
 | `scripts/linux/` | Unprivileged-daemon `ufw` lifecycle helpers (`llgss-firewall.sh`, `run-with-firewall.sh`, `llgss.service.example`) | Running LAN-only TV tests or deploying on Linux |
 | `tests/fakes/` | Headless `SyntheticVideoCapture` (1080p60 NV12 barcode) & `SyntheticAudioCapture` (48 kHz 440 Hz) | Writing unit, integration, or E2E tests |
 
@@ -57,6 +58,7 @@
 - **Rebuild PDFs:** `python3 documentations/code/tex_to_pdf.py` after editing any `.tex` file.
 - **Git SSH:** Remote pushes/fetches require network access outside strict sandboxes.
 - **Dependencies:** `libopus` pkg-config module is `opus`; `libdatachannel` uses `PREFER_SYSTEM_LIB=OFF` (bundled `plog`/`usrsctp`/`libjuice`/`libsrtp`). OpenSSL 4.x returns `const X509_NAME*` from `X509_get_subject_name()`.
+- **FFmpeg 63 (`libavcodec` 63.24.100):** `FF_PROFILE_H264_*` is replaced by `AV_PROFILE_H264_*`; use `AV_FRAME_FLAG_KEY` over `key_frame`. Both `libx264` and `h264_nvenc` emit SPS `42c02a` (CB), `4d402a` (Main), `64002a` (High) for L4.2 — `MatchesProfileLevelId()` validates `profile_idc`/`level_idc` + RFC 6184 constraint flags.
 - **TSan (`libdatachannel` v0.25.0):** `synchronized_stored_callback` lacks `using synchronized_callback::operator=;`, causing an upstream teardown race suppressed narrowly in `cmake/tsan_suppressions.txt`.
 - **Firewall (`ufw`):** Active on dev host; use `scripts/linux/llgss-firewall.sh` (or `run-with-firewall.sh`) to open/close `LLGSS-MANAGED` LAN-only rules for `8080`/`8443` TCP and `50000:50031` UDP. Never run `sudo` inside the C++ daemon.
 
@@ -65,7 +67,8 @@
 - `[2026-12-25]` `287f896` — Finalized `HLD.tex`, added `tex_to_pdf.py`, compiled `HLD.pdf`, created `README.md`.
 - `[2026-12-25]` — Added `AGENTS.md`, `llgss_phased_execution_plan.{tex,pdf}`, and `llgss_testing_verification_architecture.{tex,pdf}`.
 - `[2026-12-25]` `a2ca022` — **Phase 0** merged to `master`: CMake/CTest/presets, smoke tests, linkage audit, TSan suppression, and `spikes/webos_webrtc_probe/` (5/5 CTest gates + LG webOS validated).
-- `[2026-12-25]` — **Phase 1** (`phase-1-core-pipeline`): Added `src/core/` (`clock.hpp`, `video_types.hpp`, `audio_types.hpp`, `network_config.hpp`, lock-free drop-oldest `SpscRingBuffer`, 4-thread `PipelineCoordinator`), `tests/fakes/`, `scripts/linux/` firewall lifecycle helpers, and `llgss_core_tests`. All `linux-debug`/`linux-asan`/`linux-tsan` CTest gates passed (26/26).
+- `[2026-12-25]` `3d70387` — **Phase 1** merged to `master` (PR #2): `src/core/`, `tests/fakes/`, `scripts/linux/`, `llgss_core_tests` (26/26 CTest gates).
+- `[2026-12-25]` — **Phase 2** (`phase-2-encoding-engine`): Added `src/codec/` (`h264_annexb`, `encoder_config`, `HardwareProber`, `FFmpegVideoEncoder`, `OpusAudioEncoder`), unit/integration/HIL tests, and `llgss_codec_linkage_audit`. Passed 51/51 on `linux-debug`/`linux-asan`/`linux-tsan`/`linux-release` + HIL `h264_nvenc` p50=3.10ms/p95=4.62ms/p99=5.92ms.
 
 ## LG webOS Phase 0 Findings
 - **TLS / Signaling:** Self-signed HTTPS/WSS (`:8443`) works after accepting the TV browser cert prompt. *(Confirm whether plain HTTP/WS `:8080` also works when locking Phase 3 signaling defaults.)*
@@ -74,8 +77,8 @@
 - **Audio & Recovery:** 48 kHz stereo Opus plays cleanly; page reload/reconnect cleans up and recovers without restarting the probe.
 
 ## Current State & Next Steps
-- **Done:** Docs, Phase 0 (merged `a2ca022`), and Phase 1 core pipeline/fakes/tests on `phase-1-core-pipeline`.
-- **Next:** Commit/push `phase-1-core-pipeline` & open/merge Phase 1 PR, then start **Phase 2** (`FFmpegVideoEncoder`, `HardwareProber`, `OpusAudioEncoder`).
+- **Done:** Docs, Phase 0 (`a2ca022`), Phase 1 (`3d70387`), and Phase 2 encoding engine/prober/tests on `phase-2-encoding-engine`.
+- **Next:** Review/commit/push `phase-2-encoding-engine` & merge Phase 2 PR, then start **Phase 3** (`WebRtcTransport`, HTTP/WS signaling, `web/` client).
 
 ## Maintenance Rules for Agents
 - Keep this file **under ~100 lines**; summarize/prune stale details instead of appending endlessly.
