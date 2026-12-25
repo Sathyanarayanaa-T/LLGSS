@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LLGSS Stream Client</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #000;
+      color: #f0f4f8;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      overflow: hidden;
+    }
+
+    #video {
+      width: 100vw;
+      height: 100vh;
+      display: block;
+      background: #000;
+      object-fit: contain;
+    }
+
+    .hud {
+      position: fixed;
+      top: 16px;
+      left: 16px;
+      background: rgba(10, 14, 22, 0.78);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-size: 13px;
+      line-height: 1.5;
+      min-width: 240px;
+      z-index: 20;
+      backdrop-filter: blur(4px);
+    }
+
+    .hud.hidden {
+      display: none;
+    }
+
+    .hud-row {
+      display: flex;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .hud-label {
+      color: #9fb0c7;
+    }
+
+    .hud-val {
+      color: #e6eef8;
+      font-variant-numeric: tabular-nums;
+      font-weight: 600;
+    }
+
+    .controls {
+      position: fixed;
+      top: 16px;
+      right: 16px;
+      display: flex;
+      gap: 8px;
+      z-index: 30;
+    }
+
+    button {
+      background: rgba(20, 28, 42, 0.85);
+      color: #f0f4f8;
+      border: 1px solid rgba(255, 255, 255, 0.24);
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+
+    button:hover, button:focus {
+      background: rgba(45, 70, 108, 0.92);
+      outline: none;
+    }
+
+    .unmute-overlay {
+      position: fixed;
+      bottom: 32px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 30;
+      padding: 10px 20px;
+      font-size: 15px;
+      font-weight: 600;
+      background: rgba(0, 109, 119, 0.92);
+    }
+
+    .hidden {
+      display: none !important;
+    }
+  </style>
+</head>
+<body>
+  <video id="video" autoplay playsinline></video>
+
+  <div class="controls">
+    <button id="toggleHudBtn" type="button" title="Toggle HUD (M)">HUD</button>
+    <button id="keyframeBtn" type="button" title="Request IDR Keyframe">IDR</button>
+  </div>
+
+  <div id="hud" class="hud">
+    <div class="hud-row"><span class="hud-label">Signaling</span><span id="statWs" class="hud-val">connecting</span></div>
+    <div class="hud-row"><span class="hud-label">ICE State</span><span id="statIce" class="hud-val">new</span></div>
+    <div class="hud-row"><span class="hud-label">Connection</span><span id="statConn" class="hud-val">new</span></div>
+    <div class="hud-row"><span class="hud-label">Resolution</span><span id="statRes" class="hud-val">0x0</span></div>
+    <div class="hud-row"><span class="hud-label">Decoded FPS</span><span id="statFps" class="hud-val">0.0</span></div>
+    <div class="hud-row"><span class="hud-label">Frames Decoded</span><span id="statFrames" class="hud-val">0</span></div>
+    <div class="hud-row"><span class="hud-label">Audio Track</span><span id="statAudio" class="hud-val">none</span></div>
+    <div class="hud-row"><span class="hud-label">Profile ID</span><span id="statProfile" class="hud-val">-</span></div>
+  </div>
+
+  <button id="unmuteBtn" class="unmute-overlay hidden" type="button">Enable Audio (Click / Enter)</button>
+
+  <script src="/app.js"></script>
+</body>
+</html>

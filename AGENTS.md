@@ -7,7 +7,7 @@
 
 - **Remote:** `git@github.com:Sathyanarayanaa-T/LLGSS.git` (`origin`, branch `master`)
 - **Workspace:** `/home/envee/Project/side_projects/streamer`
-- **Stage:** Phase 2 complete on branch `phase-2-encoding-engine` (all automated + HIL gates passed); ready to review/commit/PR before Phase 3.
+- **Stage:** Phase 3 implemented on branch `phase-3-webrtc-transport` (ready to review/commit/PR before Phase 4).
 
 ## File Map (Read On Demand)
 | Path | Purpose | When to read |
@@ -25,8 +25,11 @@
 | `spikes/webos_webrtc_probe/` | Phase 0 standalone LG webOS HTTP/WS + self-signed HTTPS/WSS WebRTC probe | Re-testing TV browser compatibility |
 | `src/core/` | Shared C++20 clock, video/audio interfaces, `NetworkConfig`, `SpscRingBuffer`, `PipelineCoordinator` | Implementing codecs, transport, or platform adapters |
 | `src/codec/` | `h264_annexb`, `encoder_config`, `HardwareProber`, `FFmpegVideoEncoder`, `OpusAudioEncoder`, `ffmpeg_raii.hpp` | Tuning encoding, probing, or Phase 4/6 HW frames |
+| `src/net/` | `rtp_timestamp`, `sdp_profile`, `signaling_protocol`, `http_static`, `tls_cert`, `WebRtcTransport`, `SignalingServer` | Modifying WebRTC transport, TLS, signaling, or v2 input DC |
+| `web/` | Zero-dependency HTML5/JS client (`index.html`, `app.js`) with auto-reconnect & HUD | Updating browser/LG webOS streaming UI |
 | `scripts/linux/` | Unprivileged-daemon `ufw` lifecycle helpers (`llgss-firewall.sh`, `run-with-firewall.sh`, `llgss.service.example`) | Running LAN-only TV tests or deploying on Linux |
 | `tests/fakes/` | Headless `SyntheticVideoCapture` (1080p60 NV12 barcode) & `SyntheticAudioCapture` (48 kHz 440 Hz) | Writing unit, integration, or E2E tests |
+| `tests/e2e/` | Playwright headless Chromium E2E test (`test_webrtc_e2e.py`, skips cleanly w/ exit 77 if missing) | Running or extending browser E2E checks |
 
 ### `HLD.tex` Section Guide (for targeted reads)
 - `L54–65`: Engineering tenets · `L66–82`: v1 scope & future hooks
@@ -59,7 +62,9 @@
 - **Git SSH:** Remote pushes/fetches require network access outside strict sandboxes.
 - **Dependencies:** `libopus` pkg-config module is `opus`; `libdatachannel` uses `PREFER_SYSTEM_LIB=OFF` (bundled `plog`/`usrsctp`/`libjuice`/`libsrtp`). OpenSSL 4.x returns `const X509_NAME*` from `X509_get_subject_name()`.
 - **FFmpeg 63 (`libavcodec` 63.24.100):** `FF_PROFILE_H264_*` is replaced by `AV_PROFILE_H264_*`; use `AV_FRAME_FLAG_KEY` over `key_frame`. Both `libx264` and `h264_nvenc` emit SPS `42c02a` (CB), `4d402a` (Main), `64002a` (High) for L4.2 — `MatchesProfileLevelId()` validates `profile_idc`/`level_idc` + RFC 6184 constraint flags.
-- **TSan (`libdatachannel` v0.25.0):** `synchronized_stored_callback` lacks `using synchronized_callback::operator=;`, causing an upstream teardown race suppressed narrowly in `cmake/tsan_suppressions.txt`.
+- **TSan (`libdatachannel` v0.25.0):** `synchronized_stored_callback` lacks `using synchronized_callback::operator=;`, suppressed narrowly in `cmake/tsan_suppressions.txt`. In live DTLS+SCTP loopback (`WebRtcLoopbackTest`), uninstrumented OpenSSL 4.x (`libcrypto.so.4+0x233b37`) and bundled `usrsctp` (`deps/usrsctp/usrsctplib/netinet/*`) also trigger upstream TSan reports — zero races in LLGSS code; do NOT broaden `cmake/tsan_suppressions.txt` silently.
+- **`libjuice` loopback:** `libdatachannel` skips `127.0.0.1` unless `rtc::Configuration::bindAddress = "127.0.0.1"` is explicitly set (`SignalingServer` forwards non-`0.0.0.0` `--bind` into `WebRtcTransportConfig::bind_address`).
+- **E2E (`Playwright`):** Chromium exists at `/usr/bin/chromium`, but Python `playwright` is not installed (`llgss_e2e_webrtc` returns exit `77` / `Skipped`).
 - **Firewall (`ufw`):** Active on dev host; use `scripts/linux/llgss-firewall.sh` (or `run-with-firewall.sh`) to open/close `LLGSS-MANAGED` LAN-only rules for `8080`/`8443` TCP and `50000:50031` UDP. Never run `sudo` inside the C++ daemon.
 
 ## Progress Log
@@ -68,7 +73,8 @@
 - `[2026-12-25]` — Added `AGENTS.md`, `llgss_phased_execution_plan.{tex,pdf}`, and `llgss_testing_verification_architecture.{tex,pdf}`.
 - `[2026-12-25]` `a2ca022` — **Phase 0** merged to `master`: CMake/CTest/presets, smoke tests, linkage audit, TSan suppression, and `spikes/webos_webrtc_probe/` (5/5 CTest gates + LG webOS validated).
 - `[2026-12-25]` `3d70387` — **Phase 1** merged to `master` (PR #2): `src/core/`, `tests/fakes/`, `scripts/linux/`, `llgss_core_tests` (26/26 CTest gates).
-- `[2026-12-25]` — **Phase 2** (`phase-2-encoding-engine`): Added `src/codec/` (`h264_annexb`, `encoder_config`, `HardwareProber`, `FFmpegVideoEncoder`, `OpusAudioEncoder`), unit/integration/HIL tests, and `llgss_codec_linkage_audit`. Passed 51/51 on `linux-debug`/`linux-asan`/`linux-tsan`/`linux-release` + HIL `h264_nvenc` p50=3.10ms/p95=4.62ms/p99=5.92ms.
+- `[2026-12-25]` `c19e5cc` — **Phase 2** merged to `master` (PR #3, `0f28227`): `src/codec/`, codec unit/integration/HIL tests, `llgss_codec_linkage_audit` (51/51 + HIL `h264_nvenc` p50=3.10ms/p95=4.62ms/p99=5.92ms).
+- `[2026-12-25]` — **Phase 3** (`phase-3-webrtc-transport`): Added `src/net/` (`rtp_timestamp`, `sdp_profile`, `signaling_protocol`, `http_static`, `tls_cert`, `WebRtcTransport`, `SignalingServer`), `web/` client, `src/main.cpp` `--synthetic` daemon, `llgss_net` unit/integration/linkage tests, and `tests/e2e/test_webrtc_e2e.py`. Passed `linux-debug` 69/69, `linux-asan` 69/69 (0 leaks), `linux-tsan` 68/69 (0 LLGSS races; loopback hits uninstrumented `libcrypto.so.4` + upstream `usrsctp`), PLI IDR recovery=1 frame, E2E skipped (exit 77, Playwright missing).
 
 ## LG webOS Phase 0 Findings
 - **TLS / Signaling:** Self-signed HTTPS/WSS (`:8443`) works after accepting the TV browser cert prompt. *(Confirm whether plain HTTP/WS `:8080` also works when locking Phase 3 signaling defaults.)*
@@ -77,8 +83,8 @@
 - **Audio & Recovery:** 48 kHz stereo Opus plays cleanly; page reload/reconnect cleans up and recovers without restarting the probe.
 
 ## Current State & Next Steps
-- **Done:** Docs, Phase 0 (`a2ca022`), Phase 1 (`3d70387`), and Phase 2 encoding engine/prober/tests on `phase-2-encoding-engine`.
-- **Next:** Review/commit/push `phase-2-encoding-engine` & merge Phase 2 PR, then start **Phase 3** (`WebRtcTransport`, HTTP/WS signaling, `web/` client).
+- **Done:** Docs, Phase 0 (`a2ca022`), Phase 1 (`3d70387`), Phase 2 (`c19e5cc`), and Phase 3 (`phase-3-webrtc-transport`, ready for review).
+- **Next:** Review/decide TSan suppression policy for uninstrumented `libcrypto.so.4`/`usrsctp` (if desired), install Playwright for browser E2E, manual LG webOS smoke check, commit/push/merge Phase 3 PR, then start **Phase 4** (Linux Portal + PipeWire DMA-BUF/audio).
 
 ## Maintenance Rules for Agents
 - Keep this file **under ~100 lines**; summarize/prune stale details instead of appending endlessly.

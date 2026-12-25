@@ -27,6 +27,7 @@ endif()
 # ------------------------------------------------------------------------------
 option(LLGSS_BUILD_TESTS "Build LLGSS GoogleTest suites" ON)
 option(LLGSS_BUILD_SPIKES "Build standalone validation spikes" ON)
+option(LLGSS_ENABLE_SYNTHETIC_MODE "Enable --synthetic test streaming mode in llgss daemon" ON)
 option(LLGSS_ENABLE_ASAN "Enable AddressSanitizer" OFF)
 option(LLGSS_ENABLE_UBSAN "Enable UndefinedBehaviorSanitizer" OFF)
 option(LLGSS_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
@@ -223,16 +224,70 @@ target_link_libraries(llgss_codec
 )
 
 # ------------------------------------------------------------------------------
-# Daemon stub executable (replaced incrementally in Phases 2–5)
+# Phase 3 platform-agnostic WebRTC transport & signaling server
+# ------------------------------------------------------------------------------
+add_library(llgss_net STATIC
+    src/net/sdp_profile.cpp
+    src/net/signaling_protocol.cpp
+    src/net/http_static.cpp
+    src/net/tls_cert.cpp
+    src/net/webrtc_transport.cpp
+    src/net/signaling_server.cpp
+)
+target_include_directories(llgss_net
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(llgss_net
+    PUBLIC
+        llgss_core
+        llgss_codec
+        LibDataChannel::LibDataChannel
+        OpenSSL::SSL
+        OpenSSL::Crypto
+        Threads::Threads
+    PRIVATE
+        llgss_warnings
+        llgss_sanitizers
+)
+if(WIN32)
+    target_link_libraries(llgss_net PUBLIC ws2_32)
+endif()
+
+# ------------------------------------------------------------------------------
+# Headless synthetic test fakes (shared by test suites and optional daemon mode)
+# ------------------------------------------------------------------------------
+if(LLGSS_BUILD_TESTS OR LLGSS_ENABLE_SYNTHETIC_MODE)
+    add_library(llgss_test_fakes STATIC
+        tests/fakes/synthetic_video_capture.cpp
+        tests/fakes/synthetic_audio_capture.cpp
+    )
+    target_include_directories(llgss_test_fakes
+        PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tests
+    )
+    target_link_libraries(llgss_test_fakes
+        PUBLIC llgss_core
+        PRIVATE llgss_warnings llgss_sanitizers
+    )
+endif()
+
+# ------------------------------------------------------------------------------
+# Daemon executable (Phase 3 synthetic WebRTC streaming mode)
 # ------------------------------------------------------------------------------
 add_executable(llgss src/main.cpp)
+target_compile_definitions(llgss PRIVATE
+    LLGSS_DEFAULT_WEB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/web"
+    LLGSS_ENABLE_SYNTHETIC_MODE=$<IF:$<BOOL:${LLGSS_ENABLE_SYNTHETIC_MODE}>,1,0>
+)
 target_link_libraries(llgss PRIVATE
     llgss_core
     llgss_codec
-    llgss_media_deps
+    llgss_net
     llgss_warnings
     llgss_sanitizers
 )
+if(LLGSS_ENABLE_SYNTHETIC_MODE)
+    target_link_libraries(llgss PRIVATE llgss_test_fakes)
+endif()
 
 # ------------------------------------------------------------------------------
 # Phase 0 standalone LG webOS WebRTC validation spike
@@ -245,18 +300,6 @@ endif()
 # Tests
 # ------------------------------------------------------------------------------
 if(LLGSS_BUILD_TESTS)
-    add_library(llgss_test_fakes STATIC
-        tests/fakes/synthetic_video_capture.cpp
-        tests/fakes/synthetic_audio_capture.cpp
-    )
-    target_include_directories(llgss_test_fakes
-        PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/tests
-    )
-    target_link_libraries(llgss_test_fakes
-        PUBLIC llgss_core
-        PRIVATE llgss_warnings llgss_sanitizers
-    )
-
     add_executable(llgss_smoke_tests tests/unit/test_phase0_smoke.cpp)
     target_link_libraries(llgss_smoke_tests PRIVATE
         llgss_media_deps
@@ -330,6 +373,36 @@ if(LLGSS_BUILD_TESTS)
         PROPERTIES LABELS "hil"
     )
 
+    add_executable(llgss_net_unit_tests
+        tests/unit/test_rtp_timestamp.cpp
+        tests/unit/test_signaling_protocol.cpp
+        tests/unit/test_http_static.cpp
+        tests/unit/test_webrtc_config_and_sdp.cpp
+    )
+    target_link_libraries(llgss_net_unit_tests PRIVATE
+        llgss_net
+        llgss_warnings
+        llgss_sanitizers
+        GTest::gtest_main
+    )
+    gtest_discover_tests(llgss_net_unit_tests
+        PROPERTIES LABELS "unit;sanitizer"
+    )
+
+    add_executable(llgss_net_integration_tests
+        tests/integration/test_webrtc_loopback.cpp
+    )
+    target_link_libraries(llgss_net_integration_tests PRIVATE
+        llgss_net
+        llgss_test_fakes
+        llgss_warnings
+        llgss_sanitizers
+        GTest::gtest_main
+    )
+    gtest_discover_tests(llgss_net_integration_tests
+        PROPERTIES LABELS "integration;sanitizer"
+    )
+
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         find_program(READELF_EXECUTABLE readelf)
         if(READELF_EXECUTABLE)
@@ -350,6 +423,31 @@ if(LLGSS_BUILD_TESTS)
                     -P ${CMAKE_SOURCE_DIR}/cmake/CheckNoProprietaryLinkage.cmake
             )
             set_tests_properties(llgss_codec_linkage_audit PROPERTIES LABELS "unit")
+
+            add_test(
+                NAME llgss_net_linkage_audit
+                COMMAND ${CMAKE_COMMAND}
+                    -DREADELF=${READELF_EXECUTABLE}
+                    -DBINARY=$<TARGET_FILE:llgss_net_integration_tests>
+                    -P ${CMAKE_SOURCE_DIR}/cmake/CheckNoProprietaryLinkage.cmake
+            )
+            set_tests_properties(llgss_net_linkage_audit PROPERTIES LABELS "unit")
+        endif()
+
+        find_program(PYTHON3_EXECUTABLE python3)
+        if(PYTHON3_EXECUTABLE)
+            add_test(
+                NAME llgss_e2e_webrtc
+                COMMAND ${PYTHON3_EXECUTABLE}
+                    ${CMAKE_SOURCE_DIR}/tests/e2e/test_webrtc_e2e.py
+                    --binary $<TARGET_FILE:llgss>
+                    --web-dir ${CMAKE_SOURCE_DIR}/web
+            )
+            set_tests_properties(llgss_e2e_webrtc PROPERTIES
+                LABELS "e2e"
+                SKIP_RETURN_CODE 77
+                TIMEOUT 60
+            )
         endif()
     endif()
 endif()
