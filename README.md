@@ -4,22 +4,20 @@ A lean, self-hosted **C++20** game streaming daemon that captures desktop video 
 
 No Docker, no GStreamer, no monolithic `libwebrtc`, and no hard-linked proprietary GPU libraries (`libcuda` / `libnvidia-encode` / `libnvcuvid`).
 
----
-
 ## Current Status
 
-**Linux end-to-end streaming works today** (video + desktop audio + A/V sync + auto-reconnect), verified against both desktop browsers and an LG webOS TV browser.
+Linux end-to-end streaming works today (video, desktop audio, A/V sync, and auto-reconnect), verified against desktop browsers and an LG webOS TV browser.
 
 | Phase | Milestone | Status |
 | --- | --- | --- |
-| **Phase 0** | LG webOS WebRTC spike, CMake/CTest skeleton, linkage audit | ✅ Done |
-| **Phase 1** | Core interfaces, monotonic clock, lock-free SPSC ring buffer, 4-thread pipeline, synthetic fakes | ✅ Done |
-| **Phase 2** | `FFmpegVideoEncoder`, `OpusAudioEncoder`, runtime GPU probing (`NVENC` → `VA-API` → `libx264`) | ✅ Done |
-| **Phase 3** | `libdatachannel` WebRTC transport, HTTP/HTTPS/WS/WSS signaling server, vanilla HTML5/JS client | ✅ Done |
-| **Phase 4** | Linux capture adapter: XDG Desktop Portal (`sd-bus`) + PipeWire (`DMA-BUF` / `SHM`) video & monitor audio | ✅ Done |
-| **Phase 5** | `/metrics` JSON telemetry endpoint, adaptive bitrate controller, GPU-reset recovery, 30-min soak harness | ⏳ Planned |
-| **Phase 6** | Windows capture adapter: DXGI Desktop Duplication (`ID3D11Texture2D`) + WASAPI loopback audio | ⏳ Planned |
-| **Phase 7** | Cross-distro packaging (AppImage/Flatpak, Windows ZIP) & GitHub Actions CI matrix | ⏳ Planned |
+| Phase 0 | LG webOS WebRTC spike, CMake/CTest skeleton, linkage audit | Done |
+| Phase 1 | Core interfaces, monotonic clock, lock-free SPSC ring buffer, 4-thread pipeline, synthetic fakes | Done |
+| Phase 2 | `FFmpegVideoEncoder`, `OpusAudioEncoder`, runtime GPU probing (`NVENC` -> `VA-API` -> `libx264`) | Done |
+| Phase 3 | `libdatachannel` WebRTC transport, HTTP/HTTPS/WS/WSS signaling server, vanilla HTML5/JS client | Done |
+| Phase 4 | Linux capture adapter: XDG Desktop Portal (`sd-bus`) + PipeWire (`DMA-BUF` / `SHM`) video & monitor audio | Done |
+| Phase 5 | `/metrics` JSON telemetry endpoint, adaptive bitrate controller, GPU-reset recovery, 30-min soak harness | Planned |
+| Phase 6 | Windows capture adapter: DXGI Desktop Duplication (`ID3D11Texture2D`) + WASAPI loopback audio | Planned |
+| Phase 7 | Cross-distro packaging (AppImage/Flatpak, Windows ZIP) & GitHub Actions CI matrix | Planned |
 
 ### What Works Right Now
 - Live Wayland desktop/window screen capture via **XDG Desktop Portal (`ScreenCast`)** with atomic `restore_token` persistence (`~/.local/state/llgss/portal_token`, `0600` perms).
@@ -35,8 +33,6 @@ No Docker, no GStreamer, no monolithic `libwebrtc`, and no hard-linked proprieta
 - **Virtual Extended Display:** Abstract `DisplayTarget` handle is ready for future virtual monitors (VDD on Windows, compositor virtual outputs / `VKMS` on Linux).
 - **Remote Input Injection:** An unordered, unreliable (`maxRetransmits = 0`) WebRTC DataChannel (`llgss-input`) is already negotiated and reserved for future gamepad/keyboard/mouse forwarding.
 - **LAN Only:** No STUN/TURN relays are configured when `--lan-only` is active (default).
-
----
 
 ## Prerequisites
 
@@ -71,8 +67,6 @@ sudo apt update && sudo apt install -y build-essential cmake ninja-build pkg-con
 
 > **Windows:** CMake presets (`windows-msvc-debug`, `windows-msvc-release`) exist for building the shared core/codec/net libraries and synthetic mode using `FFMPEG_ROOT` / `OPUS_ROOT` (or vcpkg). Live DXGI/WASAPI capture is planned for Phase 6.
 
----
-
 ## Build
 
 Clone the repository and configure + build with CMake presets:
@@ -95,8 +89,6 @@ Other available presets in [CMakePresets.json](CMakePresets.json):
 | `linux-asan` | Debug build with AddressSanitizer + UBSan + leak detection |
 | `linux-tsan` | Debug build with ThreadSanitizer (`cmake/tsan_suppressions.txt`) |
 | `windows-msvc-debug` / `windows-msvc-release` | Windows MSVC builds (shared core + synthetic mode) |
-
----
 
 ## Running LLGSS (Linux)
 
@@ -176,8 +168,6 @@ Usage: llgss [options]
   --help                      Show this help message
 ```
 
----
-
 ## Testing & Verification
 
 LLGSS uses a 5-tier CTest verification suite (`unit`, `sanitizer`, `integration`, `hil`, `e2e`):
@@ -208,8 +198,6 @@ ctest --preset linux-release -L "hil" --output-on-failure
 - Under `linux-tsan`, `WebRtcLoopbackTest` may report upstream data races inside uninstrumented OpenSSL 4.x (`libcrypto.so.4`) and bundled `usrsctp`; LLGSS code itself reports zero races.
 - All `*_linkage_audit` tests run `readelf -d` to guarantee `libcuda`, `libnvidia-encode`, and `libnvcuvid` are never hard-linked.
 
----
-
 ## Troubleshooting & Notes
 
 - **LG webOS shows `profile-level-id=64001f` in logs/HUD:** Expected under `level-asymmetry-allowed=1`. The TV advertises `64001f` (High L3.1) as its send cap while `h264_nvenc`/`libx264` continues encoding `64002a` (High L4.2) 1080p60 cleanly.
@@ -218,8 +206,6 @@ ctest --preset linux-release -L "hil" --output-on-failure
 - **High latency on Wi-Fi:** Try lowering bitrate (e.g. `--bitrate-kbps 10000`) and check the `jb XXms` jitter-buffer readout in the browser HUD (`m` key).
 - **Firewall rules left behind after a hard kill:** Run `sudo ./scripts/linux/llgss-firewall.sh down` (only removes rules tagged `LLGSS-MANAGED`).
 - **Systemd service example:** See [scripts/linux/llgss.service.example](scripts/linux/llgss.service.example) for running LLGSS as a user service.
-
----
 
 ## Repository Layout
 
@@ -245,8 +231,6 @@ LLGSS/
 └── documentations/                # HLD, phased execution plan, testing architecture (.tex + .pdf)
 ```
 
----
-
 ## Architecture & Target Latency Budget
 
 | Layer | Linux (Implemented) | Windows (Planned Phase 6) |
@@ -267,8 +251,6 @@ LLGSS/
 | LG webOS Jitter Buffer + HW Decode | 10.0 – 16.0 ms |
 | TV Display Scanout (Game Mode) | 8.0 – 12.0 ms |
 | **Total Glass-to-Glass Latency** | **23.5 – 40.5 ms** |
-
----
 
 ## Documentation
 
