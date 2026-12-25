@@ -1,0 +1,29 @@
+# Build directories
+/build/
+/build-*/
+/out/
+CMakeUserPresets.json
+compile_commands.json
+
+# Generated TLS certificates & keys (spike / local dev)
+*.pem
+*.key
+*.crt
+
+# LaTeX build artifacts
+documentations/*.aux
+documentations/*.log
+documentations/*.out
+documentations/*.toc
+documentations/*.fls
+documentations/*.fdb_latexmk
+documentations/*.synctex.gz
+
+# IDE / OS
+.vscode/
+.idea/
+.cache/
+*.swp
+*~
+.DS_Store
+Thumbs.db
