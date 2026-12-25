@@ -205,11 +205,30 @@ target_link_libraries(llgss_core
 )
 
 # ------------------------------------------------------------------------------
+# Phase 2 platform-agnostic encoding engine & runtime GPU prober
+# ------------------------------------------------------------------------------
+add_library(llgss_codec STATIC
+    src/codec/h264_annexb.cpp
+    src/codec/encoder_config.cpp
+    src/codec/hardware_prober.cpp
+    src/codec/ffmpeg_video_encoder.cpp
+    src/codec/opus_audio_encoder.cpp
+)
+target_include_directories(llgss_codec
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+target_link_libraries(llgss_codec
+    PUBLIC llgss_core
+    PRIVATE llgss_ffmpeg llgss_opus llgss_warnings llgss_sanitizers
+)
+
+# ------------------------------------------------------------------------------
 # Daemon stub executable (replaced incrementally in Phases 2–5)
 # ------------------------------------------------------------------------------
 add_executable(llgss src/main.cpp)
 target_link_libraries(llgss PRIVATE
     llgss_core
+    llgss_codec
     llgss_media_deps
     llgss_warnings
     llgss_sanitizers
@@ -266,6 +285,51 @@ if(LLGSS_BUILD_TESTS)
         PROPERTIES LABELS "unit;sanitizer"
     )
 
+    add_executable(llgss_codec_unit_tests
+        tests/unit/test_h264_annexb.cpp
+        tests/unit/test_encoder_config_and_prober.cpp
+        tests/unit/test_opus_audio_encoder.cpp
+    )
+    target_link_libraries(llgss_codec_unit_tests PRIVATE
+        llgss_codec
+        llgss_warnings
+        llgss_sanitizers
+        GTest::gtest_main
+    )
+    gtest_discover_tests(llgss_codec_unit_tests
+        PROPERTIES LABELS "unit;sanitizer"
+    )
+
+    add_executable(llgss_codec_integration_tests
+        tests/integration/test_codec_integration.cpp
+    )
+    target_link_libraries(llgss_codec_integration_tests PRIVATE
+        llgss_codec
+        llgss_test_fakes
+        llgss_ffmpeg
+        llgss_opus
+        llgss_warnings
+        llgss_sanitizers
+        GTest::gtest_main
+    )
+    gtest_discover_tests(llgss_codec_integration_tests
+        PROPERTIES LABELS "integration;sanitizer"
+    )
+
+    add_executable(llgss_codec_hil_tests
+        tests/integration/test_codec_hil.cpp
+    )
+    target_link_libraries(llgss_codec_hil_tests PRIVATE
+        llgss_codec
+        llgss_test_fakes
+        llgss_warnings
+        llgss_sanitizers
+        GTest::gtest_main
+    )
+    gtest_discover_tests(llgss_codec_hil_tests
+        PROPERTIES LABELS "hil"
+    )
+
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         find_program(READELF_EXECUTABLE readelf)
         if(READELF_EXECUTABLE)
@@ -277,6 +341,15 @@ if(LLGSS_BUILD_TESTS)
                     -P ${CMAKE_SOURCE_DIR}/cmake/CheckNoProprietaryLinkage.cmake
             )
             set_tests_properties(llgss_linkage_audit PROPERTIES LABELS "unit")
+
+            add_test(
+                NAME llgss_codec_linkage_audit
+                COMMAND ${CMAKE_COMMAND}
+                    -DREADELF=${READELF_EXECUTABLE}
+                    -DBINARY=$<TARGET_FILE:llgss_codec_integration_tests>
+                    -P ${CMAKE_SOURCE_DIR}/cmake/CheckNoProprietaryLinkage.cmake
+            )
+            set_tests_properties(llgss_codec_linkage_audit PROPERTIES LABELS "unit")
         endif()
     endif()
 endif()

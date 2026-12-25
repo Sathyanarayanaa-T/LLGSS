@@ -1,0 +1,284 @@
+#include "codec/ffmpeg_video_encoder.hpp"
+
+#include <cstring>
+#include <utility>
+
+#include "codec/ffmpeg_raii.hpp"
+#include "codec/h264_annexb.hpp"
+
+namespace llgss::codec {
+namespace {
+
+#ifdef AV_PROFILE_H264_MAIN
+static_assert(AV_PROFILE_H264_CONSTRAINED_BASELINE == (66 | (1 << 9)));
+static_assert(AV_PROFILE_H264_MAIN == 77);
+static_assert(AV_PROFILE_H264_HIGH == 100);
+#endif
+
+void CopyNv12ToFrame(const core::GpuFrame& src, AVFrame& dst) {
+    const auto* src_base = static_cast<const uint8_t*>(src.native_handle);
+    const std::size_t src_stride = src.stride;
+    const std::size_t row_bytes = static_cast<std::size_t>(src.width);
+
+    for (uint32_t y = 0; y < src.height; ++y) {
+        std::memcpy(dst.data[0] + static_cast<std::size_t>(y) * static_cast<std::size_t>(dst.linesize[0]),
+                    src_base + static_cast<std::size_t>(y) * src_stride,
+                    row_bytes);
+    }
+
+    const uint8_t* src_uv = src_base + src_stride * static_cast<std::size_t>(src.height);
+    const uint32_t uv_height = src.height / 2U;
+    for (uint32_t y = 0; y < uv_height; ++y) {
+        std::memcpy(dst.data[1] + static_cast<std::size_t>(y) * static_cast<std::size_t>(dst.linesize[1]),
+                    src_uv + static_cast<std::size_t>(y) * src_stride,
+                    row_bytes);
+    }
+}
+
+bool ValidateCpuNv12Frame(const core::GpuFrame& frame,
+                          const VideoEncoderConfig& config,
+                          std::string& error_out) {
+    if (frame.format == core::PixelFormat::kDmaBuf) {
+        // Phase 4 (Linux) seam: import DMA-BUF FD via AV_PIX_FMT_DRM_PRIME hardware frames ctx.
+        error_out = "DMA-BUF zero-copy encoding is scheduled for Phase 4; pass CPU kNv12 frame";
+        return false;
+    }
+    if (frame.format == core::PixelFormat::kD3D11) {
+        // Phase 6 (Windows) seam: wrap ID3D11Texture2D* via AV_PIX_FMT_D3D11 hardware frames ctx.
+        error_out = "D3D11 zero-copy encoding is scheduled for Phase 6; pass CPU kNv12 frame";
+        return false;
+    }
+    if (frame.format != core::PixelFormat::kNv12) {
+        error_out = "Unsupported pixel format; FFmpegVideoEncoder currently expects PixelFormat::kNv12";
+        return false;
+    }
+    if (frame.native_handle == nullptr) {
+        error_out = "GpuFrame::native_handle is null";
+        return false;
+    }
+    if (frame.width != config.width || frame.height != config.height) {
+        error_out = "Frame dimensions do not match initialized encoder dimensions";
+        return false;
+    }
+    if (frame.stride < frame.width) {
+        error_out = "Frame stride is smaller than frame width";
+        return false;
+    }
+    const std::size_t min_bytes =
+        static_cast<std::size_t>(frame.stride) * static_cast<std::size_t>(frame.height) * 3U / 2U;
+    if (frame.data_size < min_bytes) {
+        error_out = "Frame data_size is too small for NV12 planes";
+        return false;
+    }
+    return true;
+}
+
+} // namespace
+
+struct FFmpegVideoEncoder::Impl {
+    detail::OpenedEncoderSession session{};
+    detail::AVFramePtr sw_frame{};
+    detail::AVFramePtr hw_frame{};
+    detail::AVPacketPtr packet{};
+};
+
+FFmpegVideoEncoder::FFmpegVideoEncoder() : impl_(std::make_unique<Impl>()) {}
+
+FFmpegVideoEncoder::~FFmpegVideoEncoder() {
+    Shutdown();
+}
+
+void FFmpegVideoEncoder::Shutdown() noexcept {
+    if (impl_) {
+        impl_->packet.reset();
+        impl_->hw_frame.reset();
+        impl_->sw_frame.reset();
+        impl_->session = {};
+    }
+    active_codec_name_.clear();
+    initialized_ = false;
+    used_nvenc_fallback_flags_ = false;
+    first_frame_ = true;
+    frame_index_ = 0;
+    keyframe_requested_.store(false, std::memory_order_release);
+}
+
+bool FFmpegVideoEncoder::Initialize(uint32_t width,
+                                    uint32_t height,
+                                    uint32_t fps,
+                                    uint32_t bitrate_kbps) {
+    VideoEncoderConfig cfg{};
+    cfg.width = width;
+    cfg.height = height;
+    cfg.fps = fps;
+    cfg.bitrate_kbps = bitrate_kbps;
+    return Initialize(cfg, nullptr);
+}
+
+bool FFmpegVideoEncoder::Initialize(const VideoEncoderConfig& config,
+                                    const HardwareProber* prober) {
+    Shutdown();
+    last_error_.clear();
+    last_probe_result_ = {};
+
+    if (!config.IsValid()) {
+        last_error_ = "Invalid VideoEncoderConfig (require even dimensions >= 16, fps > 0, bitrate_kbps > 0)";
+        return false;
+    }
+
+    HardwareProber default_prober{};
+    const HardwareProber& active_prober = (prober != nullptr) ? *prober : default_prober;
+    ProbeResult probe = active_prober.Probe(config);
+    last_probe_result_ = probe;
+    if (!probe.found) {
+        last_error_ = "No usable H.264 encoder found during runtime probing";
+        return false;
+    }
+
+    detail::OpenedEncoderSession session{};
+    std::string open_error;
+    if (!detail::OpenEncoderSession(config, probe.params, session, open_error)) {
+        last_error_ = open_error;
+        return false;
+    }
+
+    detail::AVFramePtr sw_frame(av_frame_alloc());
+    detail::AVPacketPtr packet(av_packet_alloc());
+    if (!sw_frame || !packet) {
+        last_error_ = "Failed to allocate AVFrame/AVPacket";
+        return false;
+    }
+
+    sw_frame->format = AV_PIX_FMT_NV12;
+    sw_frame->width = static_cast<int>(config.width);
+    sw_frame->height = static_cast<int>(config.height);
+    const int buf_ret = av_frame_get_buffer(sw_frame.get(), 32);
+    if (buf_ret < 0) {
+        last_error_ = "av_frame_get_buffer failed: " + detail::AvErrorString(buf_ret);
+        return false;
+    }
+
+    detail::AVFramePtr hw_frame{};
+    if (session.input_pix_fmt == AV_PIX_FMT_VAAPI) {
+        hw_frame.reset(av_frame_alloc());
+        if (!hw_frame) {
+            last_error_ = "Failed to allocate VA-API AVFrame";
+            return false;
+        }
+    }
+
+    impl_->session = std::move(session);
+    impl_->sw_frame = std::move(sw_frame);
+    impl_->hw_frame = std::move(hw_frame);
+    impl_->packet = std::move(packet);
+
+    config_ = config;
+    active_params_ = std::move(probe.params);
+    active_backend_ = probe.backend;
+    active_codec_name_ = active_params_.codec_name;
+    used_nvenc_fallback_flags_ = probe.used_nvenc_fallback_flags;
+    first_frame_ = true;
+    frame_index_ = 0;
+    keyframe_requested_.store(false, std::memory_order_release);
+    initialized_ = true;
+    return true;
+}
+
+void FFmpegVideoEncoder::RequestKeyframe() {
+    keyframe_requested_.store(true, std::memory_order_release);
+}
+
+bool FFmpegVideoEncoder::Encode(const core::GpuFrame& frame, core::EncodedPacket& out_pkt) {
+    out_pkt = {};
+    if (!initialized_ || !impl_ || !impl_->session.ctx) {
+        last_error_ = "FFmpegVideoEncoder is not initialized";
+        return false;
+    }
+
+    std::string validation_error;
+    if (!ValidateCpuNv12Frame(frame, config_, validation_error)) {
+        last_error_ = validation_error;
+        return false;
+    }
+
+    const int writable_ret = av_frame_make_writable(impl_->sw_frame.get());
+    if (writable_ret < 0) {
+        last_error_ = "av_frame_make_writable failed: " + detail::AvErrorString(writable_ret);
+        return false;
+    }
+
+    CopyNv12ToFrame(frame, *impl_->sw_frame);
+
+    const bool force_idr =
+        first_frame_ || keyframe_requested_.exchange(false, std::memory_order_acq_rel);
+    AVFrame* submit_frame = impl_->sw_frame.get();
+
+    if (impl_->session.input_pix_fmt == AV_PIX_FMT_VAAPI) {
+        av_frame_unref(impl_->hw_frame.get());
+        int ret = av_hwframe_get_buffer(impl_->session.hw_frames_ctx.get(), impl_->hw_frame.get(), 0);
+        if (ret < 0) {
+            last_error_ = "av_hwframe_get_buffer(VAAPI) failed: " + detail::AvErrorString(ret);
+            return false;
+        }
+        ret = av_hwframe_transfer_data(impl_->hw_frame.get(), impl_->sw_frame.get(), 0);
+        if (ret < 0) {
+            last_error_ = "av_hwframe_transfer_data(VAAPI) failed: " + detail::AvErrorString(ret);
+            return false;
+        }
+        submit_frame = impl_->hw_frame.get();
+    }
+
+    submit_frame->pts = frame_index_++;
+    if (force_idr) {
+        submit_frame->pict_type = AV_PICTURE_TYPE_I;
+#ifdef AV_FRAME_FLAG_KEY
+        submit_frame->flags |= AV_FRAME_FLAG_KEY;
+#else
+        submit_frame->key_frame = 1;
+#endif
+    } else {
+        submit_frame->pict_type = AV_PICTURE_TYPE_NONE;
+#ifdef AV_FRAME_FLAG_KEY
+        submit_frame->flags &= ~AV_FRAME_FLAG_KEY;
+#else
+        submit_frame->key_frame = 0;
+#endif
+    }
+
+    const int send_ret = avcodec_send_frame(impl_->session.ctx.get(), submit_frame);
+    if (send_ret < 0) {
+        last_error_ = "avcodec_send_frame failed: " + detail::AvErrorString(send_ret);
+        return false;
+    }
+
+    av_packet_unref(impl_->packet.get());
+    const int recv_ret = avcodec_receive_packet(impl_->session.ctx.get(), impl_->packet.get());
+    if (recv_ret < 0) {
+        last_error_ = "avcodec_receive_packet failed: " + detail::AvErrorString(recv_ret);
+        return false;
+    }
+
+    first_frame_ = false;
+    const std::size_t pkt_size = static_cast<std::size_t>(impl_->packet->size);
+    out_pkt.annexb_data.assign(impl_->packet->data, impl_->packet->data + pkt_size);
+    out_pkt.pts_us = frame.pts_us;
+    out_pkt.frame_id = frame.frame_id;
+
+    const AccessUnitSummary summary = InspectAccessUnit(out_pkt.annexb_data);
+    out_pkt.is_keyframe = ((impl_->packet->flags & AV_PKT_FLAG_KEY) != 0) || summary.has_idr;
+
+    av_packet_unref(impl_->packet.get());
+
+    // Mandatory LG webOS Phase 0 guardrail: verify emitted SPS matches requested profile-level-id.
+    if (config_.strict_profile_check && summary.sps_profile_level.valid &&
+        !summary.sps_profile_level.MatchesProfileLevelId(active_params_.expected_profile_level_id)) {
+        last_error_ = "Encoded SPS profile-level-id mismatch: got " +
+                      summary.sps_profile_level.ToHexString() + ", expected compatible with " +
+                      active_params_.expected_profile_level_id;
+        return false;
+    }
+
+    return true;
+}
+
+} // namespace llgss::codec
