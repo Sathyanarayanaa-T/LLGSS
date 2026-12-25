@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -26,6 +27,13 @@
 #include "fakes/synthetic_video_capture.hpp"
 #endif
 
+#if defined(__linux__) && LLGSS_HAS_LINUX_CAPTURE
+#include "platform/linux/dmabuf_fallback.hpp"
+#include "platform/linux/pipewire_audio_capture.hpp"
+#include "platform/linux/pipewire_video_capture.hpp"
+#include "platform/linux/xdg_portal_session.hpp"
+#endif
+
 namespace {
 
 std::atomic<bool> g_stop_requested{false};
@@ -39,8 +47,12 @@ struct DaemonOptions {
     bool enable_http = true;
     bool enable_tls = true;
     bool lan_only = true;
+    bool force_shm = false;
+    bool no_audio = false;
     std::string bind_address = "0.0.0.0";
     std::filesystem::path web_dir = LLGSS_DEFAULT_WEB_DIR;
+    std::filesystem::path portal_token_path;
+    std::string audio_target;
     llgss::core::NetworkConfig network{};
     std::string profile = "auto";
     std::string encoder = "auto";
@@ -90,25 +102,29 @@ llgss::codec::VideoEncoderBackend ParseEncoderBackend(std::string_view name) {
 void PrintUsage(const char* argv0) {
     std::cout
         << "Usage: " << argv0 << " [options]\n"
-        << "  --synthetic              Stream synthetic 1080p60 NV12 + 440 Hz stereo audio\n"
-        << "  --web-dir <path>         Static web client directory (default: " LLGSS_DEFAULT_WEB_DIR ")\n"
-        << "  --bind <ip>              Bind address (default: 0.0.0.0)\n"
-        << "  --http-port <port>       HTTP/WS port (default: 8080, 0 = ephemeral)\n"
-        << "  --https-port <port>      HTTPS/WSS port (default: 8443, 0 = ephemeral)\n"
-        << "  --rtc-port-begin <port>  WebRTC UDP port range start (default: 50000)\n"
-        << "  --rtc-port-end <port>    WebRTC UDP port range end (default: 50031)\n"
-        << "  --profile <id>           auto | 64002a | 4d002a | 42e02a | 42e028 (default: auto)\n"
-        << "  --encoder <name>         auto | nvenc | vaapi | libx264 (default: auto)\n"
-        << "  --width <px>             Video width (default: 1920)\n"
-        << "  --height <px>            Video height (default: 1080)\n"
-        << "  --fps <fps>              Target frame rate (default: 60)\n"
-        << "  --bitrate-kbps <kbps>    Target CBR video bitrate (default: 18000)\n"
-        << "  --no-tls                 Disable HTTPS/WSS listener\n"
-        << "  --no-http                Disable plain HTTP/WS listener\n"
-        << "  --lan-only               Restrict peers to RFC1918 + loopback (default: on)\n"
-        << "  --allow-non-lan          Disable LAN-only peer IP filter\n"
-        << "  --duration-sec <sec>     Optional auto-exit duration (0 = run until signal)\n"
-        << "  --help                   Show this help message\n";
+        << "  --synthetic                 Stream synthetic 1080p60 NV12 + 440 Hz stereo audio\n"
+        << "  --force-shm                 Force MemFd/SHM capture path (skip DMA-BUF negotiation)\n"
+        << "  --portal-token-path <path>  Override XDG ScreenCast restore_token path\n"
+        << "  --audio-target <node>       Override PipeWire audio target/monitor node\n"
+        << "  --no-audio                  Disable desktop audio capture (video-only)\n"
+        << "  --web-dir <path>            Static web client directory (default: " LLGSS_DEFAULT_WEB_DIR ")\n"
+        << "  --bind <ip>                 Bind address (default: 0.0.0.0)\n"
+        << "  --http-port <port>          HTTP/WS port (default: 8080, 0 = ephemeral)\n"
+        << "  --https-port <port>         HTTPS/WSS port (default: 8443, 0 = ephemeral)\n"
+        << "  --rtc-port-begin <port>     WebRTC UDP port range start (default: 50000)\n"
+        << "  --rtc-port-end <port>       WebRTC UDP port range end (default: 50031)\n"
+        << "  --profile <id>              auto | 64002a | 4d002a | 42e02a | 42e028 (default: auto)\n"
+        << "  --encoder <name>            auto | nvenc | vaapi | libx264 (default: auto)\n"
+        << "  --width <px>                Video width (default: 1920)\n"
+        << "  --height <px>               Video height (default: 1080)\n"
+        << "  --fps <fps>                 Target frame rate (default: 60)\n"
+        << "  --bitrate-kbps <kbps>       Target CBR video bitrate (default: 18000)\n"
+        << "  --no-tls                    Disable HTTPS/WSS listener\n"
+        << "  --no-http                   Disable plain HTTP/WS listener\n"
+        << "  --lan-only                  Restrict peers to RFC1918 + loopback (default: on)\n"
+        << "  --allow-non-lan             Disable LAN-only peer IP filter\n"
+        << "  --duration-sec <sec>        Optional auto-exit duration (0 = run until signal)\n"
+        << "  --help                      Show this help message\n";
 }
 
 bool ParseArgs(int argc, char* argv[], DaemonOptions& opts) {
@@ -126,6 +142,10 @@ bool ParseArgs(int argc, char* argv[], DaemonOptions& opts) {
             std::exit(0);
         } else if (arg == "--synthetic") {
             opts.synthetic = true;
+        } else if (arg == "--force-shm") {
+            opts.force_shm = true;
+        } else if (arg == "--no-audio") {
+            opts.no_audio = true;
         } else if (arg == "--no-tls") {
             opts.enable_tls = false;
         } else if (arg == "--no-http") {
@@ -134,6 +154,14 @@ bool ParseArgs(int argc, char* argv[], DaemonOptions& opts) {
             opts.lan_only = true;
         } else if (arg == "--allow-non-lan") {
             opts.lan_only = false;
+        } else if (arg == "--portal-token-path") {
+            const auto v = next_value();
+            if (v.empty()) return false;
+            opts.portal_token_path = std::filesystem::path(v);
+        } else if (arg == "--audio-target") {
+            const auto v = next_value();
+            if (v.empty()) return false;
+            opts.audio_target = std::string(v);
         } else if (arg == "--web-dir") {
             const auto v = next_value();
             if (v.empty()) return false;
@@ -182,9 +210,14 @@ bool ParseArgs(int argc, char* argv[], DaemonOptions& opts) {
 
 class ConfiguredVideoEncoder final : public llgss::core::IVideoEncoder {
 public:
+    using DmaBufRejectedCallback = std::function<void(uint64_t modifier, std::string_view reason)>;
+
     ConfiguredVideoEncoder(llgss::codec::H264Profile profile,
-                           llgss::codec::VideoEncoderBackend preferred_backend)
-        : profile_(profile), preferred_backend_(preferred_backend) {}
+                           llgss::codec::VideoEncoderBackend preferred_backend,
+                           DmaBufRejectedCallback on_dmabuf_rejected = {})
+        : profile_(profile),
+          preferred_backend_(preferred_backend),
+          on_dmabuf_rejected_(std::move(on_dmabuf_rejected)) {}
 
     void SetProfile(llgss::codec::H264Profile profile) noexcept { profile_ = profile; }
 
@@ -209,7 +242,16 @@ public:
     }
 
     bool Encode(const llgss::core::GpuFrame& frame, llgss::core::EncodedPacket& out_pkt) override {
-        return inner_.Encode(frame, out_pkt);
+        const bool ok = inner_.Encode(frame, out_pkt);
+        if (!ok && inner_.last_dmabuf_rejected() && on_dmabuf_rejected_) {
+            uint64_t mod = 0x00ffffffffffffffULL;
+            if (frame.format == llgss::core::PixelFormat::kDmaBuf && frame.native_handle != nullptr) {
+                mod = static_cast<const llgss::codec::DmaBufFrameInfo*>(frame.native_handle)->modifier;
+            }
+            on_dmabuf_rejected_(mod, inner_.last_error());
+            inner_.ClearDmaBufRejected();
+        }
+        return ok;
     }
 
     void RequestKeyframe() override { inner_.RequestKeyframe(); }
@@ -217,42 +259,20 @@ public:
 private:
     llgss::codec::H264Profile profile_;
     llgss::codec::VideoEncoderBackend preferred_backend_;
+    DmaBufRejectedCallback on_dmabuf_rejected_;
     llgss::codec::FFmpegVideoEncoder inner_;
 };
 
-} // namespace
-
-int main(int argc, char* argv[]) {
-    DaemonOptions opts;
-    if (!ParseArgs(argc, argv, opts)) {
-        PrintUsage(argv[0]);
-        return 1;
-    }
-
-    std::signal(SIGINT, OnSignal);
-    std::signal(SIGTERM, OnSignal);
-#ifndef _WIN32
-    std::signal(SIGPIPE, SIG_IGN);
-#endif
-
-    rtc::InitLogger(rtc::LogLevel::Warning);
-
-    if (!opts.synthetic) {
-        std::cerr << "[llgss] Phase 4 live capture adapters are not implemented yet; "
-                     "run with --synthetic for end-to-end WebRTC streaming.\n";
-        return 1;
-    }
-
-#if !LLGSS_ENABLE_SYNTHETIC_MODE
-    std::cerr << "[llgss] binary built with LLGSS_ENABLE_SYNTHETIC_MODE=OFF\n";
-    return 1;
-#else
-    llgss::fakes::SyntheticVideoCapture video_capture(/*realtime_pacing=*/true);
-    llgss::fakes::SyntheticAudioCapture audio_capture(/*realtime_pacing=*/true);
-    ConfiguredVideoEncoder video_encoder(llgss::codec::H264Profile::kHigh,
-                                         ParseEncoderBackend(opts.encoder));
-    llgss::codec::OpusAudioEncoder audio_encoder;
-
+int RunServerLoop(const DaemonOptions& opts,
+                  const char* mode_label,
+                  llgss::core::IVideoCapture& video_capture,
+                  llgss::core::IAudioCapture* audio_capture,
+                  ConfiguredVideoEncoder& video_encoder,
+                  llgss::codec::OpusAudioEncoder& audio_encoder,
+                  uint32_t stream_width,
+                  uint32_t stream_height,
+                  std::function<void()> on_before_start = {},
+                  std::function<void()> on_after_stop = {}) {
     llgss::net::SignalingServer* server_ptr = nullptr;
     std::mutex pipeline_mutex;
     std::unique_ptr<llgss::core::PipelineCoordinator> pipeline;
@@ -260,8 +280,18 @@ int main(int argc, char* argv[]) {
     auto stop_pipeline = [&]() {
         std::lock_guard<std::mutex> lock(pipeline_mutex);
         if (pipeline) {
+            const auto pstats = pipeline->Stats();
             pipeline->Stop();
             pipeline.reset();
+            std::cout << "[llgss] pipeline stats: video_cap=" << pstats.video_frames_captured
+                      << " video_enc=" << pstats.video_packets_encoded
+                      << " video_drop=" << (pstats.video_frames_dropped + pstats.video_packets_dropped)
+                      << " audio_cap=" << pstats.audio_frames_captured
+                      << " audio_enc=" << pstats.audio_packets_encoded
+                      << " audio_drop=" << pstats.audio_packets_dropped << '\n';
+            if (on_after_stop) {
+                on_after_stop();
+            }
             std::cout << "[llgss] streaming pipeline stopped\n";
         }
     };
@@ -272,14 +302,17 @@ int main(int argc, char* argv[]) {
             pipeline->Stop();
             pipeline.reset();
         }
+        if (on_before_start) {
+            on_before_start();
+        }
         const auto h264_profile = llgss::net::H264ProfileFromLevelId(profile_level_id)
                                       .value_or(llgss::codec::H264Profile::kConstrainedBaseline);
         video_encoder.SetProfile(h264_profile);
 
         llgss::core::PipelineConfig pcfg;
-        pcfg.display.id = "synthetic";
-        pcfg.display.width = opts.width;
-        pcfg.display.height = opts.height;
+        pcfg.display.id = mode_label;
+        pcfg.display.width = stream_width;
+        pcfg.display.height = stream_height;
         pcfg.display.fps = opts.fps;
         pcfg.audio.sample_rate = 48000;
         pcfg.audio.channels = 2;
@@ -290,8 +323,10 @@ int main(int argc, char* argv[]) {
         llgss::core::PipelineDependencies deps;
         deps.video_capture = &video_capture;
         deps.video_encoder = &video_encoder;
-        deps.audio_capture = &audio_capture;
-        deps.audio_encoder = &audio_encoder;
+        if (audio_capture != nullptr) {
+            deps.audio_capture = audio_capture;
+            deps.audio_encoder = &audio_encoder;
+        }
         deps.on_video_packet = [server_ptr](llgss::core::EncodedPacket&& pkt) {
             if (server_ptr != nullptr) {
                 (void)server_ptr->SendVideoPacket(pkt);
@@ -312,7 +347,8 @@ int main(int argc, char* argv[]) {
         pipeline->RequestKeyframe();
         std::cout << "[llgss] peer connected (H.264 PT=" << payload_type
                   << " profile-level-id=" << profile_level_id << "), streaming "
-                  << opts.width << 'x' << opts.height << '@' << opts.fps << '\n';
+                  << stream_width << 'x' << stream_height << '@' << opts.fps
+                  << " audio=" << (audio_capture != nullptr ? "on" : "off") << '\n';
     };
 
     llgss::net::SignalingServerConfig srv_cfg;
@@ -341,7 +377,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    std::cout << "[llgss] Phase 3 synthetic daemon listening\n";
+    std::cout << "[llgss] daemon listening (" << mode_label << ")\n";
     if (opts.enable_http) {
         std::cout << "  HTTP: http://" << opts.bind_address << ':' << server.bound_http_port() << "/\n";
     }
@@ -370,5 +406,126 @@ int main(int argc, char* argv[]) {
     server.Stop();
     stop_pipeline();
     return 0;
+}
+
+} // namespace
+
+int main(int argc, char* argv[]) {
+    DaemonOptions opts;
+    if (!ParseArgs(argc, argv, opts)) {
+        PrintUsage(argv[0]);
+        return 1;
+    }
+
+    std::signal(SIGINT, OnSignal);
+    std::signal(SIGTERM, OnSignal);
+#ifndef _WIN32
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+
+    rtc::InitLogger(rtc::LogLevel::Warning);
+
+    if (opts.synthetic) {
+#if !LLGSS_ENABLE_SYNTHETIC_MODE
+        std::cerr << "[llgss] binary built with LLGSS_ENABLE_SYNTHETIC_MODE=OFF\n";
+        return 1;
+#else
+        llgss::fakes::SyntheticVideoCapture video_capture(/*realtime_pacing=*/true);
+        llgss::fakes::SyntheticAudioCapture audio_capture(/*realtime_pacing=*/true);
+        ConfiguredVideoEncoder video_encoder(llgss::codec::H264Profile::kHigh,
+                                             ParseEncoderBackend(opts.encoder));
+        llgss::codec::OpusAudioEncoder audio_encoder;
+        return RunServerLoop(opts,
+                             "synthetic",
+                             video_capture,
+                             opts.no_audio ? nullptr : &audio_capture,
+                             video_encoder,
+                             audio_encoder,
+                             opts.width,
+                             opts.height);
+#endif
+    }
+
+#if defined(__linux__) && LLGSS_HAS_LINUX_CAPTURE
+    using namespace llgss::platform::linux_cap;
+
+    PortalSessionOptions portal_opts;
+    portal_opts.target.width = opts.width;
+    portal_opts.target.height = opts.height;
+    portal_opts.target.fps = opts.fps;
+    portal_opts.include_cursor = true;
+    portal_opts.token_path = opts.portal_token_path;
+
+    XdgPortalSession portal;
+    PortalStreamInfo stream_info;
+    std::cout << "[llgss] requesting XDG ScreenCast portal session...\n";
+    if (!portal.Open(portal_opts, stream_info)) {
+        std::cerr << "[llgss] portal session failed: " << portal.last_error() << '\n';
+        return 1;
+    }
+
+    const uint32_t stream_w = (stream_info.width >= 16U && (stream_info.width % 2U == 0U))
+                                  ? stream_info.width
+                                  : opts.width;
+    const uint32_t stream_h = (stream_info.height >= 16U && (stream_info.height % 2U == 0U))
+                                  ? stream_info.height
+                                  : opts.height;
+
+    std::cout << "[llgss] portal ready: node_id=" << stream_info.node_id
+              << " size=" << stream_w << 'x' << stream_h
+              << " restored=" << (stream_info.restored_from_token ? "yes" : "no")
+              << " mode=" << (opts.force_shm ? "SHM fallback (forced)" : "DMA-BUF zero-copy (preferred)")
+              << '\n';
+
+    PipeWireVideoCaptureOptions pw_video_opts;
+    pw_video_opts.node_id = stream_info.node_id;
+    pw_video_opts.force_shm = opts.force_shm;
+    PipeWireVideoCapture video_capture(pw_video_opts);
+
+    PipeWireAudioCaptureOptions pw_audio_opts;
+    pw_audio_opts.target_node = opts.audio_target;
+    PipeWireAudioCapture audio_capture(pw_audio_opts);
+
+    ConfiguredVideoEncoder video_encoder(
+        llgss::codec::H264Profile::kHigh,
+        ParseEncoderBackend(opts.encoder),
+        [&video_capture](uint64_t mod, std::string_view reason) {
+            std::cerr << "[llgss] encoder rejected DMA-BUF (mod=0x" << std::hex << mod << std::dec
+                      << "): " << reason << " -> falling back to SHM/NV12\n";
+            (void)video_capture.NotifyDmaBufEncoderFailure(mod, reason);
+        });
+    llgss::codec::OpusAudioEncoder audio_encoder;
+
+    const int rc = RunServerLoop(
+        opts,
+        opts.force_shm ? "linux-pipewire-shm" : "linux-pipewire-dmabuf",
+        video_capture,
+        opts.no_audio ? nullptr : &audio_capture,
+        video_encoder,
+        audio_encoder,
+        stream_w,
+        stream_h,
+        [&]() {
+            if (stream_info.pipewire_fd.valid()) {
+                video_capture.SetRemoteFd(stream_info.pipewire_fd.Dup());
+            }
+            video_capture.SetTargetNodeId(stream_info.node_id);
+        },
+        [&]() {
+            const auto vstats = video_capture.Stats();
+            std::cout << "[llgss] capture stats: mode="
+                      << CaptureMemoryModeName(vstats.active_mode)
+                      << " reason=" << FallbackReasonName(vstats.fallback_reason)
+                      << " zero_copy_frames=" << vstats.zero_copy_frames
+                      << " shm_fallback_frames=" << vstats.shm_fallback_frames
+                      << " dropped=" << vstats.dropped_frames << '\n';
+        });
+
+    portal.Stop();
+    return rc;
+#else
+    std::cerr << "[llgss] live capture is not enabled on this platform build; "
+                 "run with --synthetic for end-to-end WebRTC streaming.\n";
+    return 1;
 #endif
 }

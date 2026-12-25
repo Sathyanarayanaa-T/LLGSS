@@ -27,6 +27,8 @@
 
   var lastFramesDecoded = 0;
   var lastStatsTimeMs = 0;
+  var lastJitterDelay = 0;
+  var lastJitterCount = 0;
   var negotiatedProfile = "-";
 
   function getRequestedProfile() {
@@ -125,6 +127,8 @@
     remoteStream = null;
     lastFramesDecoded = 0;
     lastStatsTimeMs = 0;
+    lastJitterDelay = 0;
+    lastJitterCount = 0;
     setText(statIce, "closed");
     setText(statConn, "closed");
     setText(statAudio, "none");
@@ -162,13 +166,22 @@
           stats.forEach(function (report) {
             if (report.type === "inbound-rtp" && report.kind === "video") {
               var decoded = typeof report.framesDecoded === "number" ? report.framesDecoded : 0;
+              var jbDelay = typeof report.jitterBufferDelay === "number" ? report.jitterBufferDelay : 0;
+              var jbCount = typeof report.jitterBufferEmittedCount === "number" ? report.jitterBufferEmittedCount : 0;
               setText(statFrames, decoded);
               if (lastStatsTimeMs > 0 && nowMs > lastStatsTimeMs && decoded >= lastFramesDecoded) {
                 var fps = ((decoded - lastFramesDecoded) * 1000) / (nowMs - lastStatsTimeMs);
-                setText(statFps, fps.toFixed(1));
+                var label = fps.toFixed(1);
+                if (jbCount > lastJitterCount && jbDelay >= lastJitterDelay) {
+                  var jbMs = ((jbDelay - lastJitterDelay) / (jbCount - lastJitterCount)) * 1000;
+                  label += " (jb " + jbMs.toFixed(0) + "ms)";
+                }
+                setText(statFps, label);
               }
               lastFramesDecoded = decoded;
               lastStatsTimeMs = nowMs;
+              lastJitterDelay = jbDelay;
+              lastJitterCount = jbCount;
             }
           });
         }).catch(function () {});
@@ -208,6 +221,16 @@
     };
 
     pc.ontrack = function (event) {
+      if (event.receiver) {
+        try {
+          if ("playoutDelayHint" in event.receiver) {
+            event.receiver.playoutDelayHint = 0;
+          }
+          if ("jitterBufferTarget" in event.receiver) {
+            event.receiver.jitterBufferTarget = 0;
+          }
+        } catch (e) {}
+      }
       if (event.streams && event.streams.length > 0) {
         var streamTracks = event.streams[0].getTracks();
         for (var i = 0; i < streamTracks.length; i++) {
