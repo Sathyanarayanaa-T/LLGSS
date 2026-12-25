@@ -1,48 +1,371 @@
-\documentclass[11pt,a4paper]{article}
+\documentclass[11pt, a4paper]{article}
+\usepackage[a4paper, margin=2.2cm]{geometry}
+\usepackage{fontspec}
+\usepackage[english, bidi=basic, provide=*]{babel}
+\babelprovide[import, onchar=ids fonts]{english}
+\babelfont{rm}{Noto Sans}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage[hidelinks]{hyperref}
 
-\usepackage[utf8]{inputenc}
-\usepackage[margin=1in]{geometry}
-\usepackage{hyperref}
+\definecolor{PrimaryBlue}{HTML}{1B365D}
+\definecolor{AccentTeal}{HTML}{006D77}
+\definecolor{CodeBg}{HTML}{F6F8FA}
+\definecolor{BorderGray}{HTML}{D0D7DE}
 
-\title{High-Level Design (HLD)}
-\author{}
-\date{\today}
+\lstset{
+    basicstyle=\ttfamily\footnotesize,
+    backgroundcolor=\color{CodeBg},
+    frame=single,
+    rulecolor=\color{BorderGray},
+    breaklines=true,
+    columns=fullflexible,
+    keepspaces=true,
+    tabsize=2,
+    aboveskip=8pt,
+    belowskip=8pt
+}
+
+\setlength{\parskip}{5pt}
+\setlength{\parindent}{0pt}
 
 \begin{document}
 
-\maketitle
-\tableofcontents
-\newpage
+\begin{center}
+    {\LARGE\bfseries\color{PrimaryBlue} High-Level Design (HLD): Low-Latency Game Streaming Service}\\[6pt]
+    {\large Cross-Platform (Linux \& Windows) 1080p60 Host-to-Browser Architecture}\\[10pt]
+\end{center}
 
-\section{Overview}
-% High-level summary of the system and its purpose.
+\begin{table}[h!]
+\centering
+\small
+\begin{tabularx}{\textwidth}{l X l X}
+\toprule
+\textbf{Document Type} & High-Level Design (HLD) & \textbf{Target Level} & SDE-1 Engineering Spec \\
+\textbf{Host Platforms} & Linux (Wayland/PipeWire), Windows 10/11 & \textbf{Client Target} & LG webOS TV Browser (HTML5/WebRTC) \\
+\textbf{Core Stack} & C++20, FFmpeg (\texttt{libavcodec}), \texttt{libdatachannel} & \textbf{Performance SLA} & 1080p @ 60 FPS, $<$40 ms LAN Latency \\
+\bottomrule
+\end{tabularx}
+\end{table}
 
-\section{Goals and Non-Goals}
-\subsection{Goals}
+\section{Executive Summary \& Engineering Tenets}
+
+This document defines the High-Level Design (HLD) for a lean, self-hosted game streaming daemon written in C++20. The system captures real-time desktop video (1080p @ 60 FPS) and system audio (48 kHz stereo) on a gaming PC running Linux or Windows, encodes both streams with minimal CPU/GPU overhead, and delivers them over a Local Area Network (LAN) to an LG Smart TV's built-in webOS browser via WebRTC.
+
+To guide technical trade-offs across v1 and future iterations, this design adheres to four core engineering tenets:
 \begin{itemize}
-    \item
+    \item \textbf{Zero-Copy Over Convenience:} Video frames must remain in GPU VRAM from capture through hardware encoding (DMA-BUF on Linux, D3D11 textures on Windows). Copying 1080p60 raw frames over PCIe to system RAM degrades game frame rates and adds 5--15 ms of avoidable latency.
+    \item \textbf{Drop Frames Over Buffering:} In real-time game streaming, stale frames are worse than dropped frames. All internal queues are bounded to a depth of 1--2 frames with overwrite-on-full semantics; no B-frames or encoder lookahead buffers are permitted.
+    \item \textbf{Thin OS Adapters, Thick Shared Core:} Platform-specific capture APIs (PipeWire/DXGI, WASAPI) are isolated behind narrow C++ interfaces. Over 80\% of the codebase---rate control, WebRTC transport, signaling, and browser UI---is shared identically across Linux and Windows.
+    \item \textbf{Graceful Hardware Degradation:} The host must dynamically probe GPU capabilities at runtime to support older NVIDIA NVENC generations, AMD/Intel GPUs (VA-API/AMF/QSV), and software fallback (\texttt{libx264}) without recompilation or distro-specific binary breakage.
 \end{itemize}
 
-\subsection{Non-Goals}
+\section{Scope: Goals, Non-Goals, and Constraints}
+
+\subsection{In-Scope (v1)}
 \begin{itemize}
-    \item
+    \item \textbf{Video Streaming:} 1920$\times$1080 at up to 60 FPS, H.264 (AVC) YUV 4:2:0, low-latency CBR/constrained-VBR.
+    \item \textbf{Audio Streaming:} 48 kHz stereo system loopback audio encoded with Opus (10--20 ms frame duration).
+    \item \textbf{Cross-Platform Host:} Single C++20 codebase compiling natively for Linux (Arch/CachyOS, Fedora, Ubuntu/Debian) and Windows 10/11.
+    \item \textbf{Zero-Install Client:} Minimal vanilla HTML5/JavaScript client served by the host over LAN HTTP/WebSockets, playable directly in the LG webOS browser.
 \end{itemize}
 
-\section{Architecture}
-% System components, responsibilities, and high-level data flow.
-
-\section{Interfaces and APIs}
-% Key external and internal interfaces.
-
-\section{Data Storage}
-% Data models and storage choices.
-
-\section{Security and Scalability}
-% Authentication, authorization, performance, and scaling considerations.
-
-\section{Open Questions}
+\subsection{Out-of-Scope (v1) \& Future Hooks}
 \begin{itemize}
-    \item
+    \item \textbf{Input Capture \& Injection:} Deferred to v2 to avoid input-loop complexity in v1; transport layer reserves a WebRTC DataChannel hook.
+    \item \textbf{Wireless Extended Display (Second Screen):} Deferred to v2; capture interfaces accept an abstract \texttt{DisplayTarget} handle so virtual displays can be attached without pipeline rewrites.
+    \item \textbf{WAN / Internet Streaming:} v1 targets LAN only (no TURN relay servers or public NAT traversal required).
 \end{itemize}
+
+\section{System Architecture \& End-to-End Data Flow}
+
+The host runs as a single native multi-threaded C++20 executable. It embeds a lightweight HTTP/WebSocket server for serving the static web client and exchanging WebRTC Session Description Protocol (SDP) and ICE candidates.
+
+\begin{lstlisting}[caption={High-Level System Architecture and Pipeline Flow}]
++================================================================================+
+|                          HOST PC (Linux / Windows)                             |
+|                                                                                |
+|  [OS Capture Adapter]        [Shared C++20 Media Core]       [Transport Layer] |
+|  +------------------+        +-----------------------+       +---------------+ |
+|  | Linux: PipeWire  | DMA-BUF| Hardware Encoder      | H.264 | libdatachannel| |
+|  |  + XDG Portal    |------->| (NVENC / VA-API /     |------>| WebRTC SRTP   | |
+|  | Win: DXGI Dupl.  | D3D11  |  AMF / QSV / x264)    | NALUs | (UDP)         | |
+|  +------------------+        +-----------------------+       +-------+-------+ |
+|                                                                      |         |
+|  +------------------+        +-----------------------+               |         |
+|  | Linux: PipeWire  |  PCM   | libopus Encoder       | Opus          |         |
+|  | Win: WASAPI Loop |------->| (48kHz, 10-20ms)      |---------------+         |
+|  +------------------+        +-----------------------+               |         |
+|                                                                      |         |
+|  [Signaling & Static HTTP] <==== WebSockets (SDP / ICE) ====>+       |         |
++==============================================================|=======|=========+
+                                                               |       | (LAN)
++==============================================================|=======|=========+
+|                          LG TV (webOS Browser)               v       v         |
+|  +--------------------------------------------------------------------------+  |
+|  | Vanilla HTML5/JS Client: RTCPeerConnection -> <video> (HW H.264 Decode)  |  |
+|  +--------------------------------------------------------------------------+  |
++================================================================================+
+\end{lstlisting}
+
+\subsection{Threading \& Concurrency Model}
+To prevent lock contention and jitter, the daemon uses four dedicated threads connected by lock-free Single-Producer Single-Consumer (SPSC) ring buffers (capacity = 2 frames, drop-oldest policy):
+\begin{enumerate}
+    \item \textbf{Video Capture Thread:} Polls PipeWire (\texttt{pw\_stream}) or DXGI (\texttt{AcquireNextFrame}) and pushes opaque GPU surface handles into the Video Ring Buffer.
+    \item \textbf{Video Encode Thread:} Pops the latest GPU surface, invokes the hardware encoder, and forwards Annex-B H.264 NAL units directly to the WebRTC video track.
+    \item \textbf{Audio Thread:} Captures 10 ms (480 samples) or 20 ms (960 samples) PCM blocks from PipeWire/WASAPI, encodes via \texttt{libopus}, and writes to the WebRTC audio track.
+    \item \textbf{Network / Signaling Thread:} Runs the event loop for the embedded HTTP/WebSocket server and \texttt{libdatachannel} ICE/DTLS/SRTP packetization.
+\end{enumerate}
+
+\section{Key Architectural Decisions \& Trade-Off Analysis}
+
+Every major architectural decision was evaluated against latency, game performance impact, cross-platform code reuse, and distro/hardware compatibility.
+
+\subsection{Decision 1: Host Language \& Media Pipeline Framework}
+\begin{table}[h!]
+\centering
+\small
+\begin{tabularx}{\textwidth}{l X X}
+\toprule
+\textbf{Option} & \textbf{Pros} & \textbf{Cons} \\
+\midrule
+\textbf{C++20 + FFmpeg (\texttt{libavcodec}) + \texttt{libdatachannel}} & Direct control over frame queues and zero-copy GPU handles; minimal binary size; identical core on Linux \& Windows. & Higher initial engineering effort than high-level pipelines; manual memory/resource lifetime management. \\
+\textbf{GStreamer} & Rapid Linux prototyping (\texttt{pipewiresrc}, \texttt{nvh264enc}, \texttt{webrtcsink}). & Severe cross-distro plugin version drift (CachyOS vs. Ubuntu); heavy Windows bundling; hidden internal buffering adds 30--50 ms latency. \\
+\textbf{Rust (\texttt{webrtc-rs} / \texttt{str0m})} & Memory safety; modern tooling. & Less mature C-ABI ergonomics for DXGI, PipeWire, and NVENC SDKs compared to native C++. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+\textbf{Selected Choice:} \textbf{C++20 + FFmpeg (\texttt{libavcodec}) + \texttt{libdatachannel}}.\\
+\textbf{Justification:} Game streaming is a deterministic, latency-sensitive systems problem. C++20 interfaces natively with PipeWire (C), DXGI/WASAPI (COM/C++), and NVENC/VA-API without FFI overhead, while \texttt{libdatachannel} provides a lean, dependency-light WebRTC stack compared to Google's monolithic \texttt{libwebrtc} \cite{libdatachannel}.
+
+\subsection{Decision 2: Host Packaging \& Deployment Model}
+\begin{table}[h!]
+\centering
+\small
+\begin{tabularx}{\textwidth}{l X X}
+\toprule
+\textbf{Option} & \textbf{Pros} & \textbf{Cons} \\
+\midrule
+\textbf{Native Binary (AppImage/Flatpak on Linux; MSI/EXE on Windows)} & Direct access to PipeWire, D-Bus XDG Portal, \texttt{/dev/dri}, and DXGI; zero container boundary friction. & Must build against an older \texttt{glibc} baseline (or Flatpak runtime) for multi-distro Linux compatibility. \\
+\textbf{Docker Container} & Reproducible environment; popular for headless cloud desktops. & Passing host Wayland/PipeWire sockets, D-Bus portals, and NVIDIA/Mesa GPU render nodes breaks portability across distros and adds deployment complexity with zero latency benefit. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+\textbf{Selected Choice:} \textbf{Native Binary (AppImage/Flatpak for Linux, standalone EXE for Windows)}.\\
+\textbf{Justification:} Docker is suited for headless server workloads, not capturing an active local gaming desktop. Shipping a native binary with dynamic GPU library loading (\texttt{dlopen}/\texttt{LoadLibrary}) maximizes compatibility across CachyOS, Fedora, and Ubuntu.
+
+\subsection{Decision 3: Linux Screen Capture Backend}
+\begin{table}[h!]
+\centering
+\small
+\begin{tabularx}{\textwidth}{l X X}
+\toprule
+\textbf{Option} & \textbf{Pros} & \textbf{Cons} \\
+\midrule
+\textbf{XDG Desktop Portal + PipeWire (DMA-BUF)} & Works uniformly across KDE, GNOME, Hyprland, and Sway on Wayland; zero-copy GPU texture sharing. & Requires one-time user permission prompt (persisted via restore token). \\
+\textbf{X11 (\texttt{XShmGetImage})} & Simple legacy API. & Fails on Wayland; forces CPU RAM copy; poor vsync/compositor behavior. \\
+\textbf{KMS / DRM (\texttt{drmModeGetFB2})} & Ultra-low latency; compositor-agnostic. & Requires \texttt{CAP\_SYS\_ADMIN} / root privileges; breaks sandboxed packaging. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+\textbf{Selected Choice:} \textbf{XDG Desktop Portal + PipeWire (DMA-BUF)} \cite{pipewire, xdgportal}.\\
+\textbf{Justification:} PipeWire is the universal multimedia standard across modern Linux distributions and delivers zero-copy DMA-BUF file descriptors directly to VA-API/NVENC without root privileges.
+
+\subsection{Decision 4: Windows Screen Capture Backend}
+\begin{table}[h!]
+\centering
+\small
+\begin{tabularx}{\textwidth}{l X X}
+\toprule
+\textbf{Option} & \textbf{Pros} & \textbf{Cons} \\
+\midrule
+\textbf{DXGI Desktop Duplication (\texttt{IDXGIOutputDuplication})} & Zero-copy \texttt{ID3D11Texture2D} in VRAM; lowest latency on Windows; captures full-screen games cleanly. & Requires handling \texttt{DXGI\_ERROR\_ACCESS\_LOST} on UAC prompts or mode switches. \\
+\textbf{Windows.Graphics.Capture (WGC)} & Supports per-window capture; resilient to mode switches. & Slightly higher compositor overhead; yellow capture border on older Windows 10 builds. \\
+\textbf{GDI (\texttt{BitBlt})} & Universally supported. & CPU-bound; unusable for 1080p60 gaming. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+\textbf{Selected Choice:} \textbf{DXGI Desktop Duplication} \cite{dxgi}.\\
+\textbf{Justification:} DXGI provides direct GPU-to-GPU texture handoff to NVENC/AMF/QSV with sub-millisecond capture overhead.
+
+\subsection{Decision 5: Video Codec \& Older NVENC Compatibility}
+\begin{table}[h!]
+\centering
+\small
+\begin{tabularx}{\textwidth}{l X X}
+\toprule
+\textbf{Option} & \textbf{Pros} & \textbf{Cons} \\
+\midrule
+\textbf{H.264 (AVC) Constrained Baseline/Main, 4:2:0} & Hardware-decoded by virtually all LG webOS TV browsers and all older NVENC GPUs (Kepler/Maxwell/Pascal+). & Slightly lower compression efficiency than HEVC/AV1 at low bitrates (negligible on LAN at 15--25 Mbps). \\
+\textbf{HEVC (H.265) / AV1} & Better quality per bit. & AV1 lacks hardware encode on older NVENC; LG webOS browser WebRTC stacks frequently lack HEVC/AV1 WebRTC decode support. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+\textbf{Selected Choice:} \textbf{H.264 (AVC) 4:2:0, 0 B-frames, Low-Latency CBR}.\\
+\textbf{Justification:} On a local network, bandwidth (15--25 Mbps) is abundant. H.264 guarantees universal hardware decode in the LG webOS browser and compatibility with older NVIDIA GPUs that lack newer NVENC SDK features \cite{nvenc}.
+
+\subsection{Decision 6: Transport Protocol}
+\begin{table}[h!]
+\centering
+\small
+\begin{tabularx}{\textwidth}{l X X}
+\toprule
+\textbf{Option} & \textbf{Pros} & \textbf{Cons} \\
+\midrule
+\textbf{WebRTC (UDP/SRTP) + WebSocket Signaling} & Sub-frame network latency; native browser hardware decode; built-in NACK/PLI recovery; no TCP head-of-line blocking. & Requires ICE/DTLS handshake and careful handling of self-signed HTTPS/TLS certs on TV browsers. \\
+\textbf{Raw WebSockets + MSE / WebCodecs} & Simpler signaling. & Runs over TCP; a single dropped Wi-Fi packet stalls all subsequent frames (head-of-line blocking). \\
+\textbf{HLS / LL-HLS / DASH} & Universal video player support. & Segment-based; minimum 1--3 seconds of latency (unplayable for games). \\
+\bottomrule
+\end{tabularx}
+\end{table}
+\textbf{Selected Choice:} \textbf{WebRTC (UDP/SRTP) with WebSocket Signaling} \cite{rfc8825}.\\
+\textbf{Justification:} WebRTC is the only browser-native protocol built on UDP with real-time congestion control and hardware-accelerated \texttt{<video>} rendering.
+
+\section{Detailed Component \& Interface Design}
+
+\subsection{Core C++20 Abstractions}
+To keep the Windows and Linux implementations decoupled from the shared core, platform-specific modules implement narrow interfaces:
+
+\begin{lstlisting}[language=C++, caption={Platform-Agnostic Capture and Encoder Interfaces (C++20)}]
+struct DisplayTarget {
+    std::string id;          // Physical output name or future virtual monitor ID
+    uint32_t width  = 1920;
+    uint32_t height = 1080;
+    uint32_t fps    = 60;
+};
+
+struct GpuFrame {
+    void* native_handle;     // DMA-BUF fd (Linux) or ID3D11Texture2D* (Windows)
+    uint64_t pts_us;         // Monotonic capture timestamp in microseconds
+    uint32_t width;
+    uint32_t height;
+};
+
+class IVideoCapture {
+public:
+    virtual ~IVideoCapture() = default;
+    virtual bool Initialize(const DisplayTarget& target) = 0;
+    virtual bool AcquireFrame(GpuFrame& out_frame, uint32_t timeout_ms) = 0;
+    virtual void ReleaseFrame(const GpuFrame& frame) = 0;
+};
+
+struct EncodedPacket {
+    std::vector<uint8_t> annexb_data; // H.264 NAL units
+    uint64_t pts_us;
+    bool is_keyframe;
+};
+
+class IVideoEncoder {
+public:
+    virtual ~IVideoEncoder() = default;
+    virtual bool Initialize(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps) = 0;
+    virtual bool Encode(const GpuFrame& frame, EncodedPacket& out_pkt) = 0;
+    virtual void RequestKeyframe() = 0; // Triggered on WebRTC PLI/FIR
+};
+\end{lstlisting}
+
+\subsection{Runtime Hardware Probing \& Older NVENC Fallback}
+To prevent crashes on older NVIDIA drivers or non-NVIDIA systems, the encoder factory dynamically probes backends in priority order at startup:
+\begin{enumerate}
+    \item \textbf{NVENC:} Dynamically load \texttt{libnvidia-encode.so.1} (Linux) or \texttt{nvEncodeAPI64.dll} (Windows). Query supported preset GUIDs and disable B-frames, lookahead, and spatial AQ if unsupported by the GPU generation.
+    \item \textbf{Vendor Hardware Fallback:} Probe \texttt{h264\_vaapi} (Linux AMD/Intel via Mesa) or \texttt{h264\_amf} / \texttt{h264\_qsv} (Windows).
+    \item \textbf{Software Fallback:} Fall back to \texttt{libx264} with \texttt{-preset ultrafast -tune zerolatency} so the service remains functional on any hardware.
+\end{enumerate}
+
+\subsection{Encoder Tuning Parameters (1080p60 Low-Latency)}
+\begin{table}[h!]
+\centering
+\small
+\begin{tabularx}{\textwidth}{l l X}
+\toprule
+\textbf{Parameter} & \textbf{Value} & \textbf{Rationale} \\
+\midrule
+Codec / Profile & H.264 Main / Constrained Baseline & Universal LG webOS hardware decoder compatibility. \\
+Pixel Format & NV12 (YUV 4:2:0) & Native hardware format for NVENC, VA-API, and TV decoders. \\
+Rate Control & CBR (15--20 Mbps) & Prevents bitrate spikes that cause Wi-Fi queue buildup. \\
+VBV Buffer Size & \texttt{bitrate / 60} (1 frame) & Enforces strict single-frame bit budget for minimum jitter. \\
+B-Frames / Lookahead & \texttt{bf = 0}, \texttt{rc-lookahead = 0} & Eliminates multi-frame reordering latency (saves 33--66 ms). \\
+GOP / Keyframe Interval & Infinite (IDR on PLI only) & Avoids periodic keyframe spikes; recovers via WebRTC PLI. \\
+Audio Codec & Opus 48 kHz, 128 kbps, 10--20 ms & Ultra-low algorithmic delay ($\le$22.5 ms) \cite{rfc6716}. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{End-to-End Latency Budget}
+
+At 60 FPS, one frame interval is 16.67 ms. To achieve responsive gameplay, the system targets a total glass-to-glass LAN latency under 40 ms (excluding TV panel post-processing; the TV must be in \textbf{Game Mode}).
+
+\begin{table}[h!]
+\centering
+\small
+\begin{tabularx}{\textwidth}{l l X}
+\toprule
+\textbf{Pipeline Stage} & \textbf{Target Budget} & \textbf{Notes / Optimization} \\
+\midrule
+1. Frame Capture (PipeWire / DXGI) & 1.0 -- 2.0 ms & Zero-copy GPU texture handle acquisition. \\
+2. Color Conversion (RGB $\rightarrow$ NV12) & 0.5 -- 1.5 ms & Executed on GPU (CUDA / VA-API / D3D11 Video Processor). \\
+3. Hardware Video Encode (1080p) & 3.0 -- 6.0 ms & Single-frame VBV, 0 B-frames, low-latency NVENC/VA-API. \\
+4. RTP Packetization \& LAN Transit & 1.0 -- 3.0 ms & Wired Ethernet or 5 GHz Wi-Fi; UDP SRTP. \\
+5. LG webOS Jitter Buffer + HW Decode & 10.0 -- 16.0 ms & Browser WebRTC jitter buffer + SoC H.264 decoder. \\
+6. TV Display Scanout (Game Mode) & 8.0 -- 12.0 ms & Hardware-dependent; disable TV motion smoothing. \\
+\midrule
+\textbf{Total Glass-to-Glass Latency} & \textbf{23.5 -- 40.5 ms} & \textbf{1.5 to 2.5 frames at 60 FPS.} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{Reliability, Failure Modes \& Observability}
+
+\begin{table}[h!]
+\centering
+\small
+\begin{tabularx}{\textwidth}{l X X}
+\toprule
+\textbf{Failure Mode} & \textbf{Impact} & \textbf{Mitigation Strategy} \\
+\midrule
+LG webOS TLS / Self-Signed Cert Rejection & Browser blocks WebSocket/WebRTC connection. & Serve signaling over plain LAN HTTP/WS where permitted by webOS, or provide automated local CA / LAN DNS instructions; test on target TV on Day 1. \\
+DXGI \texttt{ACCESS\_LOST} (UAC / Fullscreen) & Video stream freezes on Windows. & Catch error code, release \texttt{IDXGIOutputDuplication}, and re-initialize with 100 ms exponential backoff. \\
+Wi-Fi Packet Loss & Visual artifacts / macroblocking. & Honor WebRTC RTCP PLI (Picture Loss Indication) to immediately emit an IDR keyframe; adapt bitrate downward if RTT exceeds 25 ms. \\
+Older NVENC Unsupported Feature & Encoder initialization fails. & Dynamic capability probe falls back to basic H.264 preset, then VA-API/AMF/QSV, then \texttt{libx264}. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\textbf{Observability:} The host exposes a lightweight JSON telemetry endpoint (\texttt{/metrics}) tracking p50/p99 capture time, p50/p99 encode time, dropped frame count, current bitrate, and WebRTC RTCP RTT/packet loss, optionally rendered as a toggleable HUD overlay in the TV browser.
+
+\section{Future Extensibility (v2 Roadmap)}
+
+\begin{itemize}
+    \item \textbf{Wireless Second Screen (Extended Display):} Because \texttt{IVideoCapture::Initialize} accepts a \texttt{DisplayTarget}, v2 only needs to provision a virtual monitor and pass its ID. On Windows, this integrates with an open-source Virtual Display Driver (VDD); on Linux, it leverages compositor virtual outputs (e.g., KDE Wayland virtual monitors) or the kernel \texttt{VKMS} module.
+    \item \textbf{Input Capture \& Injection:} Controller (Gamepad API), keyboard, and mouse events from the browser will be serialized into compact binary structs and sent over a dedicated \textbf{WebRTC DataChannel} configured with \texttt{ordered: false} and \texttt{maxRetransmits: 0}. On the host, a thin input adapter injects events via \texttt{uinput} (Linux) or \texttt{SendInput} / ViGEmBus (Windows).
+\end{itemize}
+
+\begin{thebibliography}{9}
+
+\bibitem{rfc8825}
+H. Alvestrand, \textit{Overview: Real-Time Protocols for Browser-Based Applications}, RFC 8825, IETF, January 2021.
+
+\bibitem{rfc6716}
+J.-M. Valin, K. Vos, and T. Terriberry, \textit{Definition of the Opus Audio Codec}, RFC 6716, IETF, September 2012.
+
+\bibitem{pipewire}
+PipeWire Project, \textit{PipeWire Documentation: Video Capture and DMA-BUF Sharing}, FreeDesktop.org.
+
+\bibitem{xdgportal}
+Flatpak / FreeDesktop.org, \textit{XDG Desktop Portal Specification: ScreenCast Interface}.
+
+\bibitem{dxgi}
+Microsoft Learn, \textit{Desktop Duplication API (DXGI 1.2)}, Windows Graphics Documentation.
+
+\bibitem{nvenc}
+NVIDIA Corporation, \textit{NVIDIA Video Codec SDK: NVENC Video Encoder API Programming Guide}.
+
+\bibitem{libdatachannel}
+P.-L. Ageneau, \textit{libdatachannel: C/C++ WebRTC Network Library}, GitHub Repository Documentation.
+
+\end{thebibliography}
 
 \end{document}
