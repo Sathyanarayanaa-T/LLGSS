@@ -1,10 +1,19 @@
 #include "codec/ffmpeg_video_encoder.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <utility>
 
 #include "codec/ffmpeg_raii.hpp"
 #include "codec/h264_annexb.hpp"
+
+#ifdef __linux__
+#include <unistd.h>
+
+extern "C" {
+#include <libavutil/hwcontext_drm.h>
+}
+#endif
 
 namespace llgss::codec {
 namespace {
@@ -35,14 +44,143 @@ void CopyNv12ToFrame(const core::GpuFrame& src, AVFrame& dst) {
     }
 }
 
+#ifdef __linux__
+void FreeDrmFrameDescriptor(void*, uint8_t* data) noexcept {
+    auto* desc = reinterpret_cast<AVDRMFrameDescriptor*>(data);
+    if (desc != nullptr) {
+        for (int i = 0; i < desc->nb_objects; ++i) {
+            if (desc->objects[i].fd >= 0) {
+                ::close(desc->objects[i].fd);
+                desc->objects[i].fd = -1;
+            }
+        }
+        delete desc;
+    }
+}
+
+bool ImportDmaBufToVaapiFrame(const core::GpuFrame& frame,
+                              const VideoEncoderConfig& config,
+                              detail::OpenedEncoderSession& session,
+                              AVFrame& dst_hw_frame,
+                              std::string& error_out) {
+    if (session.input_pix_fmt != AV_PIX_FMT_VAAPI || !session.hw_frames_ctx) {
+        error_out = "DMA-BUF zero-copy import requires VA-API hardware encoder context";
+        return false;
+    }
+    if (frame.width != config.width || frame.height != config.height) {
+        error_out = "DMA-BUF frame dimensions do not match initialized encoder dimensions";
+        return false;
+    }
+    if (frame.native_fd < 0 && frame.native_handle == nullptr) {
+        error_out = "DMA-BUF frame has neither native_fd nor DmaBufFrameInfo metadata";
+        return false;
+    }
+
+    DmaBufFrameInfo info{};
+    if (frame.native_handle != nullptr) {
+        info = *static_cast<const DmaBufFrameInfo*>(frame.native_handle);
+    } else {
+        info.drm_fourcc = 0; // Caller must supply DmaBufFrameInfo for valid DRM layer format.
+        info.num_planes = 1;
+        info.planes[0].fd = frame.native_fd;
+        info.planes[0].offset = 0;
+        info.planes[0].pitch = frame.stride;
+        info.planes[0].size = frame.data_size;
+    }
+
+    if (info.drm_fourcc == 0 || info.num_planes == 0 ||
+        info.num_planes > static_cast<uint32_t>(AV_DRM_MAX_PLANES)) {
+        error_out = "Invalid DMA-BUF DRM fourcc or plane count";
+        return false;
+    }
+
+    auto desc = std::make_unique<AVDRMFrameDescriptor>();
+    for (int i = 0; i < AV_DRM_MAX_PLANES; ++i) {
+        desc->objects[i].fd = -1;
+    }
+
+    desc->nb_objects = static_cast<int>(info.num_planes);
+    desc->nb_layers = 1;
+    desc->layers[0].format = info.drm_fourcc;
+    desc->layers[0].nb_planes = static_cast<int>(info.num_planes);
+
+    for (uint32_t i = 0; i < info.num_planes; ++i) {
+        const auto& p = info.planes[i];
+        if (p.fd < 0) {
+            error_out = "DMA-BUF plane has invalid file descriptor";
+            for (int j = 0; j < static_cast<int>(i); ++j) {
+                if (desc->objects[j].fd >= 0) {
+                    ::close(desc->objects[j].fd);
+                    desc->objects[j].fd = -1;
+                }
+            }
+            return false;
+        }
+        const int dup_fd = ::dup(static_cast<int>(p.fd));
+        if (dup_fd < 0) {
+            error_out = "dup() failed while importing DMA-BUF plane FD";
+            for (int j = 0; j < static_cast<int>(i); ++j) {
+                if (desc->objects[j].fd >= 0) {
+                    ::close(desc->objects[j].fd);
+                    desc->objects[j].fd = -1;
+                }
+            }
+            return false;
+        }
+        desc->objects[i].fd = dup_fd;
+        desc->objects[i].size = static_cast<std::size_t>(p.size);
+        desc->objects[i].format_modifier = info.modifier;
+        desc->layers[0].planes[i].object_index = static_cast<int>(i);
+        desc->layers[0].planes[i].offset = static_cast<ptrdiff_t>(p.offset);
+        desc->layers[0].planes[i].pitch = static_cast<ptrdiff_t>(p.pitch);
+    }
+
+    AVDRMFrameDescriptor* raw_desc = desc.release();
+    detail::AVBufferRefPtr desc_buf(av_buffer_create(reinterpret_cast<uint8_t*>(raw_desc),
+                                                     sizeof(AVDRMFrameDescriptor),
+                                                     &FreeDrmFrameDescriptor,
+                                                     nullptr,
+                                                     0));
+    if (!desc_buf) {
+        FreeDrmFrameDescriptor(nullptr, reinterpret_cast<uint8_t*>(raw_desc));
+        error_out = "av_buffer_create failed for AVDRMFrameDescriptor";
+        return false;
+    }
+
+    detail::AVFramePtr drm_frame(av_frame_alloc());
+    if (!drm_frame) {
+        error_out = "av_frame_alloc failed for DRM_PRIME import frame";
+        return false;
+    }
+    drm_frame->format = AV_PIX_FMT_DRM_PRIME;
+    drm_frame->width = static_cast<int>(frame.width);
+    drm_frame->height = static_cast<int>(frame.height);
+    drm_frame->data[0] = reinterpret_cast<uint8_t*>(raw_desc);
+    drm_frame->buf[0] = desc_buf.release();
+
+    av_frame_unref(&dst_hw_frame);
+    dst_hw_frame.format = AV_PIX_FMT_VAAPI;
+    dst_hw_frame.width = static_cast<int>(frame.width);
+    dst_hw_frame.height = static_cast<int>(frame.height);
+    dst_hw_frame.hw_frames_ctx = av_buffer_ref(session.hw_frames_ctx.get());
+    if (dst_hw_frame.hw_frames_ctx == nullptr) {
+        error_out = "av_buffer_ref(hw_frames_ctx) failed during DMA-BUF import";
+        return false;
+    }
+
+    const int ret = av_hwframe_map(&dst_hw_frame, drm_frame.get(), AV_HWFRAME_MAP_READ);
+    if (ret < 0) {
+        av_frame_unref(&dst_hw_frame);
+        error_out = "av_hwframe_map(DRM_PRIME -> VAAPI) failed: " + detail::AvErrorString(ret);
+        return false;
+    }
+    return true;
+}
+#endif
+
 bool ValidateCpuNv12Frame(const core::GpuFrame& frame,
                           const VideoEncoderConfig& config,
                           std::string& error_out) {
-    if (frame.format == core::PixelFormat::kDmaBuf) {
-        // Phase 4 (Linux) seam: import DMA-BUF FD via AV_PIX_FMT_DRM_PRIME hardware frames ctx.
-        error_out = "DMA-BUF zero-copy encoding is scheduled for Phase 4; pass CPU kNv12 frame";
-        return false;
-    }
     if (frame.format == core::PixelFormat::kD3D11) {
         // Phase 6 (Windows) seam: wrap ID3D11Texture2D* via AV_PIX_FMT_D3D11 hardware frames ctx.
         error_out = "D3D11 zero-copy encoding is scheduled for Phase 6; pass CPU kNv12 frame";
@@ -98,6 +236,7 @@ void FFmpegVideoEncoder::Shutdown() noexcept {
     active_codec_name_.clear();
     initialized_ = false;
     used_nvenc_fallback_flags_ = false;
+    last_dmabuf_rejected_ = false;
     first_frame_ = true;
     frame_index_ = 0;
     keyframe_requested_.store(false, std::memory_order_release);
@@ -190,42 +329,80 @@ void FFmpegVideoEncoder::RequestKeyframe() {
 
 bool FFmpegVideoEncoder::Encode(const core::GpuFrame& frame, core::EncodedPacket& out_pkt) {
     out_pkt = {};
+    last_dmabuf_rejected_ = false;
     if (!initialized_ || !impl_ || !impl_->session.ctx) {
         last_error_ = "FFmpegVideoEncoder is not initialized";
         return false;
     }
 
-    std::string validation_error;
-    if (!ValidateCpuNv12Frame(frame, config_, validation_error)) {
-        last_error_ = validation_error;
-        return false;
-    }
-
-    const int writable_ret = av_frame_make_writable(impl_->sw_frame.get());
-    if (writable_ret < 0) {
-        last_error_ = "av_frame_make_writable failed: " + detail::AvErrorString(writable_ret);
-        return false;
-    }
-
-    CopyNv12ToFrame(frame, *impl_->sw_frame);
-
     const bool force_idr =
         first_frame_ || keyframe_requested_.exchange(false, std::memory_order_acq_rel);
-    AVFrame* submit_frame = impl_->sw_frame.get();
+    AVFrame* submit_frame = nullptr;
 
-    if (impl_->session.input_pix_fmt == AV_PIX_FMT_VAAPI) {
-        av_frame_unref(impl_->hw_frame.get());
-        int ret = av_hwframe_get_buffer(impl_->session.hw_frames_ctx.get(), impl_->hw_frame.get(), 0);
-        if (ret < 0) {
-            last_error_ = "av_hwframe_get_buffer(VAAPI) failed: " + detail::AvErrorString(ret);
-            return false;
+    if (frame.format == core::PixelFormat::kDmaBuf) {
+#ifdef __linux__
+        if (!impl_->hw_frame) {
+            impl_->hw_frame.reset(av_frame_alloc());
+            if (!impl_->hw_frame) {
+                last_dmabuf_rejected_ = true;
+                last_error_ = "Failed to allocate VA-API AVFrame for DMA-BUF import";
+                return false;
+            }
         }
-        ret = av_hwframe_transfer_data(impl_->hw_frame.get(), impl_->sw_frame.get(), 0);
-        if (ret < 0) {
-            last_error_ = "av_hwframe_transfer_data(VAAPI) failed: " + detail::AvErrorString(ret);
+        std::string import_error;
+        if (!ImportDmaBufToVaapiFrame(
+                frame, config_, impl_->session, *impl_->hw_frame, import_error)) {
+            last_dmabuf_rejected_ = true;
+            last_error_ = import_error;
+            if (force_idr) {
+                keyframe_requested_.store(true, std::memory_order_release);
+            }
             return false;
         }
         submit_frame = impl_->hw_frame.get();
+#else
+        last_dmabuf_rejected_ = true;
+        last_error_ = "DMA-BUF zero-copy import is only supported on Linux";
+        if (force_idr) {
+            keyframe_requested_.store(true, std::memory_order_release);
+        }
+        return false;
+#endif
+    } else {
+        std::string validation_error;
+        if (!ValidateCpuNv12Frame(frame, config_, validation_error)) {
+            last_error_ = validation_error;
+            if (force_idr) {
+                keyframe_requested_.store(true, std::memory_order_release);
+            }
+            return false;
+        }
+
+        const int writable_ret = av_frame_make_writable(impl_->sw_frame.get());
+        if (writable_ret < 0) {
+            last_error_ = "av_frame_make_writable failed: " + detail::AvErrorString(writable_ret);
+            return false;
+        }
+
+        CopyNv12ToFrame(frame, *impl_->sw_frame);
+        submit_frame = impl_->sw_frame.get();
+
+        if (impl_->session.input_pix_fmt == AV_PIX_FMT_VAAPI) {
+            av_frame_unref(impl_->hw_frame.get());
+            int ret =
+                av_hwframe_get_buffer(impl_->session.hw_frames_ctx.get(), impl_->hw_frame.get(), 0);
+            if (ret < 0) {
+                last_error_ = "av_hwframe_get_buffer(VAAPI) failed: " + detail::AvErrorString(ret);
+                return false;
+            }
+            ret = av_hwframe_transfer_data(impl_->hw_frame.get(), impl_->sw_frame.get(), 0);
+            if (ret < 0) {
+                last_error_ =
+                    "av_hwframe_transfer_data(VAAPI) failed: " + detail::AvErrorString(ret);
+                return false;
+            }
+            submit_frame = impl_->hw_frame.get();
+        }
     }
 
     submit_frame->pts = frame_index_++;
@@ -247,6 +424,9 @@ bool FFmpegVideoEncoder::Encode(const core::GpuFrame& frame, core::EncodedPacket
 
     const int send_ret = avcodec_send_frame(impl_->session.ctx.get(), submit_frame);
     if (send_ret < 0) {
+        if (frame.format == core::PixelFormat::kDmaBuf) {
+            last_dmabuf_rejected_ = true;
+        }
         last_error_ = "avcodec_send_frame failed: " + detail::AvErrorString(send_ret);
         return false;
     }

@@ -1,6 +1,8 @@
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -12,16 +14,31 @@
 
 namespace llgss::codec {
 
+inline constexpr std::size_t kMaxDmaBufPlanes = 4;
+
+/// Platform-agnostic DRM PRIME plane descriptor passed via `GpuFrame::native_handle`
+/// when `GpuFrame::format == PixelFormat::kDmaBuf`. Keeps Linux headers out of `src/codec/`.
+struct DmaBufPlaneInfo {
+    int64_t fd = -1;
+    uint32_t offset = 0;
+    uint32_t pitch = 0;
+    uint64_t size = 0;
+};
+
+struct DmaBufFrameInfo {
+    uint32_t drm_fourcc = 0;
+    uint64_t modifier = 0x00ffffffffffffffULL; // DRM_FORMAT_MOD_INVALID
+    uint32_t num_planes = 0;
+    std::array<DmaBufPlaneInfo, kMaxDmaBufPlanes> planes{};
+};
+
 /// Platform-agnostic low-latency H.264 encoder backed by FFmpeg (`libavcodec`).
 ///
-/// Supports CPU NV12 `GpuFrame` input today across `h264_nvenc`, `h264_vaapi` (via
-/// `av_hwframe_transfer_data`), and `libx264` software fallback.
+/// Supports CPU NV12 `GpuFrame` input across `h264_nvenc`, `h264_vaapi` (via
+/// `av_hwframe_transfer_data`), and `libx264` software fallback, plus zero-copy
+/// `PixelFormat::kDmaBuf` (`AV_PIX_FMT_DRM_PRIME` -> `h264_vaapi`) on Linux.
 ///
-/// Zero-copy hardware seam for later phases:
-/// - Phase 4 (Linux): `PixelFormat::kDmaBuf` -> `AV_PIX_FMT_DRM_PRIME` imported into
-///   `hw_frames_ctx` without CPU readback.
-/// - Phase 6 (Windows): `PixelFormat::kD3D11` -> `AV_PIX_FMT_D3D11` texture handle passed
-///   directly to NVENC/AMF/QSV.
+/// Zero-copy hardware seam for Phase 6 (Windows): `PixelFormat::kD3D11` -> `AV_PIX_FMT_D3D11`.
 class FFmpegVideoEncoder final : public core::IVideoEncoder {
 public:
     FFmpegVideoEncoder();
@@ -60,6 +77,10 @@ public:
     }
     [[nodiscard]] const ProbeResult& last_probe_result() const noexcept { return last_probe_result_; }
     [[nodiscard]] const std::string& last_error() const noexcept { return last_error_; }
+    /// True if the most recent `Encode()` rejected a `PixelFormat::kDmaBuf` frame/modifier,
+    /// signaling the capture adapter to fall back seamlessly to SHM/NV12.
+    [[nodiscard]] bool last_dmabuf_rejected() const noexcept { return last_dmabuf_rejected_; }
+    void ClearDmaBufRejected() noexcept { last_dmabuf_rejected_ = false; }
 
 private:
     struct Impl;
@@ -73,6 +94,7 @@ private:
     std::string last_error_;
     bool initialized_ = false;
     bool used_nvenc_fallback_flags_ = false;
+    bool last_dmabuf_rejected_ = false;
     bool first_frame_ = true;
     int64_t frame_index_ = 0;
     std::atomic<bool> keyframe_requested_{false};

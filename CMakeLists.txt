@@ -271,12 +271,60 @@ if(LLGSS_BUILD_TESTS OR LLGSS_ENABLE_SYNTHETIC_MODE)
 endif()
 
 # ------------------------------------------------------------------------------
-# Daemon executable (Phase 3 synthetic WebRTC streaming mode)
+# Phase 4 Linux capture adapter (strictly gated to Linux)
+# ------------------------------------------------------------------------------
+set(LLGSS_HAS_LINUX_CAPTURE OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    pkg_check_modules(LLGSS_PIPEWIRE REQUIRED libpipewire-0.3 libspa-0.2)
+    pkg_check_modules(LLGSS_LIBSYSTEMD REQUIRED libsystemd)
+    pkg_check_modules(LLGSS_LIBDRM REQUIRED libdrm)
+
+    add_library(llgss_platform_linux STATIC
+        src/platform/linux/spa_format_parser.cpp
+        src/platform/linux/portal_token_store.cpp
+        src/platform/linux/dmabuf_fallback.cpp
+        src/platform/linux/xdg_portal_session.cpp
+        src/platform/linux/pipewire_video_capture.cpp
+        src/platform/linux/pipewire_audio_capture.cpp
+    )
+    target_include_directories(llgss_platform_linux
+        PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
+    )
+    target_include_directories(llgss_platform_linux SYSTEM PRIVATE
+        ${LLGSS_PIPEWIRE_INCLUDE_DIRS}
+        ${LLGSS_LIBSYSTEMD_INCLUDE_DIRS}
+        ${LLGSS_LIBDRM_INCLUDE_DIRS}
+    )
+    target_compile_definitions(llgss_platform_linux PRIVATE
+        LLGSS_HAS_LINUX_CAPTURE=1
+    )
+    target_link_libraries(llgss_platform_linux
+        PUBLIC
+            llgss_core
+            llgss_codec
+        PRIVATE
+            ${LLGSS_PIPEWIRE_LIBRARIES}
+            ${LLGSS_LIBSYSTEMD_LIBRARIES}
+            ${LLGSS_LIBDRM_LIBRARIES}
+            llgss_warnings
+            llgss_sanitizers
+    )
+    target_link_directories(llgss_platform_linux PRIVATE
+        ${LLGSS_PIPEWIRE_LIBRARY_DIRS}
+        ${LLGSS_LIBSYSTEMD_LIBRARY_DIRS}
+        ${LLGSS_LIBDRM_LIBRARY_DIRS}
+    )
+    set(LLGSS_HAS_LINUX_CAPTURE ON)
+endif()
+
+# ------------------------------------------------------------------------------
+# Daemon executable (Phase 3 synthetic + Phase 4 live Linux WebRTC streaming)
 # ------------------------------------------------------------------------------
 add_executable(llgss src/main.cpp)
 target_compile_definitions(llgss PRIVATE
     LLGSS_DEFAULT_WEB_DIR="${CMAKE_CURRENT_SOURCE_DIR}/web"
     LLGSS_ENABLE_SYNTHETIC_MODE=$<IF:$<BOOL:${LLGSS_ENABLE_SYNTHETIC_MODE}>,1,0>
+    LLGSS_HAS_LINUX_CAPTURE=$<IF:$<BOOL:${LLGSS_HAS_LINUX_CAPTURE}>,1,0>
 )
 target_link_libraries(llgss PRIVATE
     llgss_core
@@ -287,6 +335,9 @@ target_link_libraries(llgss PRIVATE
 )
 if(LLGSS_ENABLE_SYNTHETIC_MODE)
     target_link_libraries(llgss PRIVATE llgss_test_fakes)
+endif()
+if(LLGSS_HAS_LINUX_CAPTURE)
+    target_link_libraries(llgss PRIVATE llgss_platform_linux)
 endif()
 
 # ------------------------------------------------------------------------------
@@ -404,6 +455,64 @@ if(LLGSS_BUILD_TESTS)
     )
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        if(LLGSS_HAS_LINUX_CAPTURE)
+            add_executable(llgss_linux_unit_tests
+                tests/unit/test_spa_format_parser.cpp
+                tests/unit/test_portal_token_store.cpp
+                tests/unit/test_dmabuf_fallback.cpp
+                tests/unit/test_linux_capture_raii.cpp
+            )
+            target_include_directories(llgss_linux_unit_tests SYSTEM PRIVATE
+                ${LLGSS_PIPEWIRE_INCLUDE_DIRS}
+                ${LLGSS_LIBDRM_INCLUDE_DIRS}
+            )
+            target_link_libraries(llgss_linux_unit_tests PRIVATE
+                llgss_platform_linux
+                llgss_warnings
+                llgss_sanitizers
+                GTest::gtest_main
+            )
+            gtest_discover_tests(llgss_linux_unit_tests
+                PROPERTIES LABELS "unit;sanitizer"
+            )
+
+            add_executable(llgss_linux_integration_tests
+                tests/integration/test_pipewire_audio_loopback.cpp
+            )
+            target_link_libraries(llgss_linux_integration_tests PRIVATE
+                llgss_platform_linux
+                llgss_warnings
+                llgss_sanitizers
+            )
+            add_test(
+                NAME llgss_pipewire_audio_loopback
+                COMMAND $<TARGET_FILE:llgss_linux_integration_tests>
+            )
+            set_tests_properties(llgss_pipewire_audio_loopback PROPERTIES
+                LABELS "integration;sanitizer"
+                SKIP_RETURN_CODE 77
+                TIMEOUT 30
+            )
+
+            add_executable(llgss_linux_hil_tests
+                tests/integration/test_linux_capture_hil.cpp
+            )
+            target_link_libraries(llgss_linux_hil_tests PRIVATE
+                llgss_platform_linux
+                llgss_warnings
+                llgss_sanitizers
+            )
+            add_test(
+                NAME llgss_linux_capture_hil
+                COMMAND $<TARGET_FILE:llgss_linux_hil_tests>
+            )
+            set_tests_properties(llgss_linux_capture_hil PROPERTIES
+                LABELS "hil"
+                SKIP_RETURN_CODE 77
+                TIMEOUT 120
+            )
+        endif()
+
         find_program(READELF_EXECUTABLE readelf)
         if(READELF_EXECUTABLE)
             add_test(
@@ -432,6 +541,17 @@ if(LLGSS_BUILD_TESTS)
                     -P ${CMAKE_SOURCE_DIR}/cmake/CheckNoProprietaryLinkage.cmake
             )
             set_tests_properties(llgss_net_linkage_audit PROPERTIES LABELS "unit")
+
+            if(TARGET llgss_linux_integration_tests)
+                add_test(
+                    NAME llgss_linux_linkage_audit
+                    COMMAND ${CMAKE_COMMAND}
+                        -DREADELF=${READELF_EXECUTABLE}
+                        -DBINARY=$<TARGET_FILE:llgss_linux_integration_tests>
+                        -P ${CMAKE_SOURCE_DIR}/cmake/CheckNoProprietaryLinkage.cmake
+                )
+                set_tests_properties(llgss_linux_linkage_audit PROPERTIES LABELS "unit")
+            endif()
         endif()
 
         find_program(PYTHON3_EXECUTABLE python3)

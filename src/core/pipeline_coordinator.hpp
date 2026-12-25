@@ -55,6 +55,9 @@ struct PipelineDependencies {
 class PipelineCoordinator {
 public:
     static constexpr std::size_t kQueueCapacity = 2;
+    // Small burst headroom for 10 ms Opus packets when PipeWire delivers 1024-4096 sample quanta
+    // (SpscRingBuffer max capacity is 14 for packed 64-bit lock-free state).
+    static constexpr std::size_t kAudioQueueCapacity = 12;
 
     PipelineCoordinator(PipelineConfig config, PipelineDependencies deps);
     ~PipelineCoordinator();
@@ -110,7 +113,7 @@ private:
 
     SpscRingBuffer<GpuFrame, kQueueCapacity> video_capture_queue_;
     SpscRingBuffer<EncodedPacket, kQueueCapacity> video_packet_queue_;
-    SpscRingBuffer<EncodedAudioPacket, kQueueCapacity> audio_packet_queue_;
+    SpscRingBuffer<EncodedAudioPacket, kAudioQueueCapacity> audio_packet_queue_;
 
     WakeSignal encode_signal_;
     WakeSignal dispatch_signal_;
