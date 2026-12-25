@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LLGSS Phase 0 — webOS WebRTC Probe</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b0e14;
+      --panel: rgba(15, 21, 31, 0.86);
+      --border: #2a3446;
+      --text: #e6edf3;
+      --muted: #9aa7b8;
+      --ok: #2ea043;
+      --warn: #d29922;
+      --err: #f85149;
+      --accent: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    }
+    #remoteVideo {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      object-fit: contain;
+      background: #000;
+    }
+    #overlay {
+      position: fixed;
+      top: 12px;
+      right: 12px;
+      width: min(460px, calc(100vw - 24px));
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      font-size: 14px;
+      line-height: 1.4;
+      backdrop-filter: blur(8px);
+      z-index: 10;
+    }
+    #overlay.hidden { display: none; }
+    .row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin: 4px 0;
+    }
+    .title {
+      font-weight: 700;
+      font-size: 15px;
+      color: var(--accent);
+    }
+    .badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: #1f2937;
+    }
+    .badge.ok { background: rgba(46, 160, 67, 0.25); color: #7ee787; }
+    .badge.warn { background: rgba(210, 153, 34, 0.25); color: #f2cc60; }
+    .badge.err { background: rgba(248, 81, 73, 0.25); color: #ffa198; }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px 12px;
+      margin-top: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+    }
+    .k { color: var(--muted); }
+    .v { text-align: right; color: var(--text); }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 10px;
+    }
+    select, button {
+      background: #161f2e;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button:hover, select:hover { border-color: var(--accent); }
+    button.primary {
+      background: #0c4a6e;
+      border-color: var(--accent);
+    }
+    #alertBox {
+      display: none;
+      margin-top: 8px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--err);
+      background: rgba(248, 81, 73, 0.16);
+      color: #ffdcd7;
+      font-size: 12px;
+      word-break: break-word;
+    }
+    #toggleBtn {
+      position: fixed;
+      bottom: 12px;
+      right: 12px;
+      z-index: 11;
+      opacity: 0.72;
+    }
+    #log {
+      margin-top: 8px;
+      max-height: 92px;
+      overflow: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px;
+      color: var(--muted);
+      border-top: 1px solid var(--border);
+      padding-top: 6px;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <video id="remoteVideo" autoplay playsinline></video>
+
+  <div id="overlay">
+    <div class="row">
+      <span class="title">LLGSS WebRTC Probe (Phase 0)</span>
+      <span id="stateBadge" class="badge warn">connecting</span>
+    </div>
+
+    <div class="grid">
+      <span class="k">Origin</span><span class="v" id="stOrigin">-</span>
+      <span class="k">Secure Context</span><span class="v" id="stSecure">-</span>
+      <span class="k">WS State</span><span class="v" id="stWs">-</span>
+      <span class="k">ICE State</span><span class="v" id="stIce">-</span>
+      <span class="k">Video Res / FPS</span><span class="v" id="stVideo">-</span>
+      <span class="k">Frames Dec/Drop</span><span class="v" id="stFrames">-</span>
+      <span class="k">Jitter Buf (ms)</span><span class="v" id="stJitter">-</span>
+      <span class="k">Bitrate (Mbps)</span><span class="v" id="stBitrate">-</span>
+      <span class="k">Audio Bytes/Pkts</span><span class="v" id="stAudio">-</span>
+      <span class="k">Negotiated H.264</span><span class="v" id="stCodec">-</span>
+      <span class="k">Client Wall ms</span><span class="v" id="stClock">-</span>
+      <span class="k">Pkt Loss (V/A)</span><span class="v" id="stLoss">-</span>
+    </div>
+
+    <div class="controls">
+      <select id="profileSelect" aria-label="H.264 profile-level-id">
+        <option value="auto">Auto (High → Main → CB)</option>
+        <option value="42e02a" selected>CB L4.2 (42e02a)</option>
+        <option value="42e028">CB L4.0 (42e028)</option>
+        <option value="4d002a">Main L4.2 (4d002a)</option>
+        <option value="64002a">High L4.2 (64002a, exact SPS)</option>
+      </select>
+      <button id="reconnectBtn" class="primary">Reconnect</button>
+      <button id="unmuteBtn">Unmute Audio</button>
+      <button id="fullscreenBtn">Fullscreen</button>
+    </div>
+
+    <div id="alertBox"></div>
+    <div id="log"></div>
+  </div>
+
+  <button id="toggleBtn">Hide HUD (H)</button>
+
+  <script src="/app.js"></script>
+</body>
+</html>
