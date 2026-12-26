@@ -117,6 +117,9 @@ public:
     virtual void ReleaseFrame(const GpuFrame& frame) = 0;
     /// Optional cooperative unblock hook invoked before joining the capture thread.
     virtual void Stop() noexcept {}
+    /// Optional per-frame capture work duration in microseconds (excluding pacing/wait sleep).
+    /// Returns 0 when not separately tracked by the capture adapter.
+    [[nodiscard]] virtual uint64_t LastCaptureWorkUs() const noexcept { return 0; }
 };
 
 struct EncodedPacket {
@@ -132,6 +135,11 @@ public:
     virtual bool Initialize(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrate_kbps) = 0;
     virtual bool Encode(const GpuFrame& frame, EncodedPacket& out_pkt) = 0;
     virtual void RequestKeyframe() = 0; // Triggered on WebRTC PLI/FIR
+    /// Optional runtime CBR bitrate update in kbps. Returns false if unsupported or failed.
+    virtual bool SetBitrate(uint32_t /*bitrate_kbps*/) { return false; }
+    /// Returns true if the most recent `Encode()` failure was a recoverable format/DMA-BUF
+    /// rejection (not a fatal GPU reset or codec error that requires encoder re-init).
+    [[nodiscard]] virtual bool IsRecoverableError() const noexcept { return false; }
 };
 
 } // namespace llgss::core

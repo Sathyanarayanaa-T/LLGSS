@@ -144,6 +144,7 @@ bool SyntheticVideoCapture::AcquireFrame(core::GpuFrame& out_frame, uint32_t tim
     const auto pool = pool_;
     lock.unlock();
 
+    const auto work_start = core::Clock::now();
     auto* alloc = new FrameAllocation();
     alloc->pool = pool;
     {
@@ -177,6 +178,11 @@ bool SyntheticVideoCapture::AcquireFrame(core::GpuFrame& out_frame, uint32_t tim
     frame.deleter = &SyntheticVideoCapture::FrameDeleter;
     frame.deleter_context = alloc;
 
+    const auto work_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                             core::Clock::now() - work_start)
+                             .count();
+    last_capture_work_us_.store(work_us > 0 ? static_cast<uint64_t>(work_us) : 1ULL,
+                                std::memory_order_relaxed);
     out_frame = std::move(frame);
     return true;
 }

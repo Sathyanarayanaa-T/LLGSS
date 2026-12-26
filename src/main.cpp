@@ -17,8 +17,11 @@
 #include "codec/encoder_config.hpp"
 #include "codec/ffmpeg_video_encoder.hpp"
 #include "codec/opus_audio_encoder.hpp"
+#include "core/bitrate_controller.hpp"
+#include "core/clock.hpp"
 #include "core/network_config.hpp"
 #include "core/pipeline_coordinator.hpp"
+#include "core/telemetry.hpp"
 #include "net/sdp_profile.hpp"
 #include "net/signaling_server.hpp"
 
@@ -281,6 +284,16 @@ public:
     }
 
     void RequestKeyframe() override { inner_.RequestKeyframe(); }
+    bool SetBitrate(uint32_t bitrate_kbps) override { return inner_.SetBitrate(bitrate_kbps); }
+    [[nodiscard]] bool IsRecoverableError() const noexcept override {
+        return inner_.IsRecoverableError();
+    }
+    [[nodiscard]] std::string_view active_codec_name() const noexcept {
+        return inner_.active_codec_name();
+    }
+    [[nodiscard]] std::string_view expected_profile_level_id() const noexcept {
+        return inner_.expected_profile_level_id();
+    }
 
 private:
     llgss::codec::H264Profile profile_;
@@ -297,8 +310,24 @@ int RunServerLoop(const DaemonOptions& opts,
                   llgss::codec::OpusAudioEncoder& audio_encoder,
                   uint32_t stream_width,
                   uint32_t stream_height,
+                  llgss::core::TelemetryRegistry& telemetry,
                   std::function<void()> on_before_start = {},
                   std::function<void()> on_after_stop = {}) {
+    const uint32_t min_bitrate_kbps = (opts.bitrate_kbps >= 4000U)
+                                          ? 4000U
+                                          : std::max<uint32_t>(500U, opts.bitrate_kbps / 2U);
+    llgss::core::BitrateControllerConfig br_cfg;
+    br_cfg.initial_bitrate_kbps = opts.bitrate_kbps;
+    br_cfg.min_bitrate_kbps = min_bitrate_kbps;
+    br_cfg.max_bitrate_kbps = opts.bitrate_kbps;
+    std::mutex bitrate_mutex;
+    llgss::core::BitrateController bitrate_ctrl(br_cfg);
+
+    telemetry.SetCaptureMode(mode_label);
+    telemetry.SetBitrateBounds(opts.bitrate_kbps, min_bitrate_kbps, opts.bitrate_kbps);
+    telemetry.SetCurrentBitrateKbps(opts.bitrate_kbps);
+    telemetry.SetZeroCopyActive(std::string_view(mode_label) == "linux-pipewire-dmabuf");
+
     llgss::net::SignalingServer* server_ptr = nullptr;
     std::mutex pipeline_mutex;
     std::unique_ptr<llgss::core::PipelineCoordinator> pipeline;
@@ -309,12 +338,19 @@ int RunServerLoop(const DaemonOptions& opts,
             const auto pstats = pipeline->Stats();
             pipeline->Stop();
             pipeline.reset();
+            {
+                std::lock_guard<std::mutex> block(bitrate_mutex);
+                bitrate_ctrl.Reset();
+            }
+            telemetry.ResetRtcpStats();
+            telemetry.SetCurrentBitrateKbps(opts.bitrate_kbps);
             std::cout << "[llgss] pipeline stats: video_cap=" << pstats.video_frames_captured
                       << " video_enc=" << pstats.video_packets_encoded
                       << " video_drop=" << (pstats.video_frames_dropped + pstats.video_packets_dropped)
                       << " audio_cap=" << pstats.audio_frames_captured
                       << " audio_enc=" << pstats.audio_packets_encoded
-                      << " audio_drop=" << pstats.audio_packets_dropped << '\n';
+                      << " audio_drop=" << pstats.audio_packets_dropped
+                      << " enc_reinit=" << pstats.encoder_reinit_count << '\n';
             if (on_after_stop) {
                 on_after_stop();
             }
@@ -328,6 +364,15 @@ int RunServerLoop(const DaemonOptions& opts,
             pipeline->Stop();
             pipeline.reset();
         }
+        {
+            std::lock_guard<std::mutex> block(bitrate_mutex);
+            bitrate_ctrl.Reset();
+        }
+        telemetry.ResetRtcpStats();
+        telemetry.SetCurrentBitrateKbps(opts.bitrate_kbps);
+        telemetry.SetCaptureMode(mode_label);
+        telemetry.SetZeroCopyActive(std::string_view(mode_label) == "linux-pipewire-dmabuf");
+
         if (on_before_start) {
             on_before_start();
         }
@@ -349,6 +394,7 @@ int RunServerLoop(const DaemonOptions& opts,
         llgss::core::PipelineDependencies deps;
         deps.video_capture = &video_capture;
         deps.video_encoder = &video_encoder;
+        deps.telemetry = &telemetry;
         if (audio_capture != nullptr) {
             deps.audio_capture = audio_capture;
             deps.audio_encoder = &audio_encoder;
@@ -370,6 +416,8 @@ int RunServerLoop(const DaemonOptions& opts,
             pipeline.reset();
             return;
         }
+        telemetry.SetActiveEncoder(video_encoder.active_codec_name());
+        telemetry.SetProfileLevelId(video_encoder.expected_profile_level_id());
         pipeline->RequestKeyframe();
         std::cout << "[llgss] peer connected (H.264 PT=" << payload_type
                   << " profile-level-id=" << profile_level_id << "), streaming "
@@ -385,6 +433,7 @@ int RunServerLoop(const DaemonOptions& opts,
     srv_cfg.video_bitrate_kbps = opts.bitrate_kbps;
     srv_cfg.enable_http = opts.enable_http;
     srv_cfg.enable_tls = opts.enable_tls;
+    srv_cfg.telemetry = &telemetry;
 
     llgss::net::SignalingServerCallbacks srv_cbs;
     srv_cbs.on_session_connected = start_pipeline_for_profile;
@@ -393,6 +442,19 @@ int RunServerLoop(const DaemonOptions& opts,
         std::lock_guard<std::mutex> lock(pipeline_mutex);
         if (pipeline) {
             pipeline->RequestKeyframe();
+        }
+    };
+    srv_cbs.on_rtcp_stats = [&](double rtt_ms, double loss_pct) {
+        std::optional<uint32_t> next_kbps;
+        {
+            std::lock_guard<std::mutex> lock(bitrate_mutex);
+            next_kbps = bitrate_ctrl.Update(rtt_ms, loss_pct, llgss::core::NowUs());
+        }
+        if (next_kbps.has_value()) {
+            std::lock_guard<std::mutex> lock(pipeline_mutex);
+            if (pipeline) {
+                pipeline->SetTargetBitrate(*next_kbps);
+            }
         }
     };
 
@@ -457,6 +519,7 @@ int main(int argc, char* argv[]) {
         std::cerr << "[llgss] binary built with LLGSS_ENABLE_SYNTHETIC_MODE=OFF\n";
         return 1;
 #else
+        llgss::core::TelemetryRegistry telemetry;
         llgss::fakes::SyntheticVideoCapture video_capture(/*realtime_pacing=*/true);
         llgss::fakes::SyntheticAudioCapture audio_capture(/*realtime_pacing=*/true);
         ConfiguredVideoEncoder video_encoder(llgss::codec::H264Profile::kHigh,
@@ -469,7 +532,8 @@ int main(int argc, char* argv[]) {
                              video_encoder,
                              audio_encoder,
                              opts.width,
-                             opts.height);
+                             opts.height,
+                             telemetry);
 #endif
     }
 
@@ -513,12 +577,15 @@ int main(int argc, char* argv[]) {
     pw_audio_opts.target_node = opts.audio_target;
     PipeWireAudioCapture audio_capture(pw_audio_opts);
 
+    llgss::core::TelemetryRegistry telemetry;
     ConfiguredVideoEncoder video_encoder(
         llgss::codec::H264Profile::kHigh,
         ParseEncoderBackend(opts.encoder),
-        [&video_capture](uint64_t mod, std::string_view reason) {
+        [&video_capture, &telemetry](uint64_t mod, std::string_view reason) {
             std::cerr << "[llgss] encoder rejected DMA-BUF (mod=0x" << std::hex << mod << std::dec
                       << "): " << reason << " -> falling back to SHM/NV12\n";
+            telemetry.SetZeroCopyActive(false);
+            telemetry.SetCaptureMode("linux-pipewire-shm");
             (void)video_capture.NotifyDmaBufEncoderFailure(mod, reason);
         });
     llgss::codec::OpusAudioEncoder audio_encoder;
@@ -532,6 +599,7 @@ int main(int argc, char* argv[]) {
         audio_encoder,
         stream_w,
         stream_h,
+        telemetry,
         [&]() {
             if (stream_info.pipewire_fd.valid()) {
                 video_capture.SetRemoteFd(stream_info.pipewire_fd.Dup());

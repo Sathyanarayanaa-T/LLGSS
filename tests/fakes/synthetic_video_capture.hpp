@@ -48,6 +48,9 @@ public:
     bool AcquireFrame(core::GpuFrame& out_frame, uint32_t timeout_ms) override;
     void ReleaseFrame(const core::GpuFrame& frame) override;
     void Stop() noexcept override;
+    [[nodiscard]] uint64_t LastCaptureWorkUs() const noexcept override {
+        return last_capture_work_us_.load(std::memory_order_relaxed);
+    }
 
     void set_realtime_pacing(bool enabled) noexcept { realtime_pacing_ = enabled; }
 
@@ -100,6 +103,7 @@ private:
 
     std::vector<uint8_t> template_nv12_;
     std::shared_ptr<BufferPool> pool_;
+    std::atomic<uint64_t> last_capture_work_us_{0};
 };
 
 } // namespace llgss::fakes

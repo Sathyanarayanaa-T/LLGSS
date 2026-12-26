@@ -7,7 +7,7 @@
 
 - **Remote:** `git@github.com:Sathyanarayanaa-T/LLGSS.git` (`origin`, branch `master`)
 - **Workspace:** repository root (run commands from the cloned `LLGSS/` directory)
-- **Stage:** Phase 4 implemented on branch `phase-4-linux-capture-adapter` (ready to review/commit/PR before Phase 5).
+- **Stage:** Phase 5 implemented on branch `phase-5-telemetry-recovery-soak` (ready for review/commit/PR before Phase 6).
 
 ## File Map (Read On Demand)
 | Path | Purpose | When to read |
@@ -23,14 +23,14 @@
 | `cmake/CheckNoProprietaryLinkage.cmake` | `readelf -d` audit blocking `libcuda`/`libnvidia-encode`/`libnvcuvid` | Auditing binary linkage |
 | `cmake/tsan_suppressions.txt` | Narrow TSan suppression for upstream `libdatachannel` v0.25.0 race | Running `linux-tsan` |
 | `spikes/webos_webrtc_probe/` | Phase 0 standalone LG webOS HTTP/WS + self-signed HTTPS/WSS WebRTC probe | Re-testing TV browser compatibility |
-| `src/core/` | Shared C++20 clock, video/audio interfaces, `NetworkConfig`, `SpscRingBuffer`, `PipelineCoordinator` | Implementing codecs, transport, or platform adapters |
-| `src/codec/` | `h264_annexb`, `encoder_config`, `HardwareProber`, `FFmpegVideoEncoder`, `OpusAudioEncoder`, `ffmpeg_raii.hpp` | Tuning encoding, probing, or Phase 4/6 HW frames |
-| `src/net/` | `rtp_timestamp`, `sdp_profile`, `signaling_protocol`, `http_static`, `tls_cert`, `WebRtcTransport`, `SignalingServer` | Modifying WebRTC transport, TLS, signaling, or v2 input DC |
+| `src/core/` | Shared C++20 clock, video/audio interfaces, `NetworkConfig`, `SpscRingBuffer`, `LatencyHistogram`, `TelemetryRegistry`, `BitrateController`, `PipelineCoordinator` | Implementing codecs, telemetry, recovery, or platform adapters |
+| `src/codec/` | `h264_annexb`, `encoder_config`, `HardwareProber`, `FFmpegVideoEncoder` (`SetBitrate`, `DRM_PRIME`), `OpusAudioEncoder`, `ffmpeg_raii.hpp` | Tuning encoding, probing, bitrate updates, or Phase 6 HW frames |
+| `src/net/` | `rtp_timestamp`, `sdp_profile`, `signaling_protocol`, `http_static`, `tls_cert`, `WebRtcTransport` (RTCP RR observer), `SignalingServer` (`/metrics`, `/health`) | Modifying WebRTC transport, TLS, signaling, `/metrics`, or v2 input DC |
 | `src/platform/linux/` | Linux-only `UniqueFd`, `spa_format_parser`, `portal_token_store`, `dmabuf_fallback`, `XdgPortalSession` (`sd-bus`), `PipeWireVideoCapture`, `PipeWireAudioCapture` | Modifying Wayland/Portal capture, DMA-BUF fallback, or desktop audio |
 | `web/` | Zero-dependency HTML5/JS client (`index.html`, `app.js`) with auto-reconnect & HUD | Updating browser/LG webOS streaming UI |
 | `scripts/linux/` | Unprivileged-daemon `ufw` lifecycle helpers (`llgss-firewall.sh`, `run-with-firewall.sh`, `llgss.service.example`) | Running LAN-only TV tests or deploying on Linux |
 | `tests/fakes/` | Headless `SyntheticVideoCapture` (1080p60 NV12 barcode) & `SyntheticAudioCapture` (48 kHz 440 Hz) | Writing unit, integration, or E2E tests |
-| `tests/e2e/` | Playwright headless Chromium E2E test (`test_webrtc_e2e.py`, skips cleanly w/ exit 77 if missing) | Running or extending browser E2E checks |
+| `tests/e2e/` | Playwright E2E (`test_webrtc_e2e.py`, skips exit 77 if missing) & `/metrics` latency/soak runner (`benchmark_latency.py`) | Running browser E2E, latency benchmarks, or 30-min soak |
 
 ### `HLD.tex` Section Guide (for targeted reads)
 - `L54–65`: Engineering tenets · `L66–82`: v1 scope & future hooks
@@ -63,9 +63,10 @@
 - **Git SSH:** Remote pushes/fetches require network access outside strict sandboxes.
 - **Dependencies:** `libopus` pkg-config module is `opus`; `libdatachannel` uses `PREFER_SYSTEM_LIB=OFF` (bundled `plog`/`usrsctp`/`libjuice`/`libsrtp`). OpenSSL 4.x returns `const X509_NAME*` from `X509_get_subject_name()`.
 - **FFmpeg 63 (`libavcodec` 63.24.100):** `FF_PROFILE_H264_*` is replaced by `AV_PROFILE_H264_*`; use `AV_FRAME_FLAG_KEY` over `key_frame`. Both `libx264` and `h264_nvenc` emit SPS `42c02a` (CB), `4d402a` (Main), `64002a` (High) for L4.2 — `MatchesProfileLevelId()` validates `profile_idc`/`level_idc` + RFC 6184 constraint flags.
-- **TSan (`libdatachannel` v0.25.0):** `synchronized_stored_callback` lacks `using synchronized_callback::operator=;`, suppressed narrowly in `cmake/tsan_suppressions.txt`. In live DTLS+SCTP loopback (`WebRtcLoopbackTest`), uninstrumented OpenSSL 4.x (`libcrypto.so.4+0x233b37`) and bundled `usrsctp` (`deps/usrsctp/usrsctplib/netinet/*`) also trigger upstream TSan reports — zero races in LLGSS code; do NOT broaden `cmake/tsan_suppressions.txt` silently.
+- **Telemetry / Soak:** `SyntheticVideoCapture` implements `LastCaptureWorkUs()` so `capture_ms` excludes 60 Hz pacing sleep; live `PipeWireVideoCapture` still uses `AcquireFrame` wall time until wired. `FFmpegVideoEncoder::SetBitrate()` updates `h264_nvenc` in-place and re-opens `libx264`/`VA-API` seamlessly. `benchmark_latency.py` runs `/metrics` + `VmRSS` smoke without Playwright (exits 77 only with `--require-browser`).
+- **TSan (`libdatachannel` v0.25.0):** `synchronized_stored_callback` is suppressed narrowly in `cmake/tsan_suppressions.txt`. Live DTLS+SCTP loopback tests (`WebRtcLoopbackTest`, `Phase5FaultInjectionTest`) hit uninstrumented OpenSSL 4.x (`libcrypto.so.4+0x233b37`) and bundled `usrsctp` (`sctp_output.c:7584`) — zero races in LLGSS code; do NOT broaden suppressions silently.
 - **`libjuice` loopback:** `libdatachannel` skips `127.0.0.1` unless `rtc::Configuration::bindAddress = "127.0.0.1"` is explicitly set (`SignalingServer` forwards non-`0.0.0.0` `--bind` into `WebRtcTransportConfig::bind_address`).
-- **E2E (`Playwright`):** Chromium exists at `/usr/bin/chromium`, but Python `playwright` is not installed (`llgss_e2e_webrtc` returns exit `77` / `Skipped`).
+- **E2E (`Playwright`):** Arch `python-playwright` + Chromium installed (`llgss_e2e_webrtc` passes in ~3.5 s). Headless Chromium requires `--disable-features=WebRtcHideLocalIpsWithMdns` for loopback `recvonly` WebRTC. In `benchmark_latency.py`, cold NVENC first-frame warmup drops happen in `t=0..1s` (0 drops steady state); co-located Chromium decode raises `h264_nvenc` `encode_ms_p95` (~9 ms vs 5.3 ms standalone HIL).
 - **Linux capture deps / sandbox:** `libpipewire-0.3` 1.6.12, `libspa-0.2` 0.2, `libsystemd` 262 (`sd-bus`), `libdrm` 2.4.134. Build SPA pods with `spa_pod_builder_push_choice` (no C99 compound literals under `-Wpedantic`). Allow `framerate` `min=0/1` (Wayland portals emit variable `0/1`). Audio needs sample-accurate `pts_us` + burst headroom (`kAudioQueueCapacity=12`, `kMaxPendingAudioFrames=16`) for 1024–2048 sample quanta; client sets `playoutDelayHint`/`jitterBufferTarget=0`. `FFmpegVideoEncoder` imports `AV_PIX_FMT_DRM_PRIME` -> `h264_vaapi` (`libavutil/hwcontext_drm.h` under `#ifdef __linux__`); `h264_nvenc`/`libx264` trigger SHM fallback. In sandboxes `$XDG_RUNTIME_DIR` (`/run/user/$UID`) is unmounted, so `llgss_pipewire_audio_loopback` & `llgss_linux_capture_hil` skip (exit `77`).
 - **Firewall (`ufw`):** Active on dev host; use `scripts/linux/llgss-firewall.sh` (or `run-with-firewall.sh`) to open/close `LLGSS-MANAGED` LAN-only rules for `8080`/`8443` TCP and `50000:50031` UDP. Never run `sudo` inside the C++ daemon.
 
@@ -77,7 +78,8 @@
 - `[2026-12-25]` `3d70387` — **Phase 1** merged to `master` (PR #2): `src/core/`, `tests/fakes/`, `scripts/linux/`, `llgss_core_tests` (26/26 CTest gates).
 - `[2026-12-25]` `c19e5cc` — **Phase 2** merged to `master` (PR #3, `0f28227`): `src/codec/`, codec unit/integration/HIL tests, `llgss_codec_linkage_audit` (51/51 + HIL `h264_nvenc` p50=3.10ms/p95=4.62ms/p99=5.92ms).
 - `[2026-12-25]` `155af18` — **Phase 3** merged to `master` (PR #4, `a6d82d2`): `src/net/`, `web/`, `src/main.cpp` `--synthetic` daemon, `llgss_net` tests, `test_webrtc_e2e.py` (69/69 debug/asan, 68/69 tsan w/ upstream `libcrypto.so.4`/`usrsctp`).
-- `[2026-12-25]` — **Phase 4** (`phase-4-linux-capture-adapter`): Added Linux-only `src/platform/linux/` (`UniqueFd`, SPA parser/RGB32->NV12, atomic `0600` token store, DMA-BUF->SHM fallback SM, `sd-bus` `XdgPortalSession`, `PipeWireVideoCapture`/`PipeWireAudioCapture`), `FFmpegVideoEncoder` `AV_PIX_FMT_DRM_PRIME` seam, live `src/main.cpp` flags (`--force-shm`, `--portal-token-path`, `--audio-target`, `--no-audio`), unit/integration/HIL tests, `llgss_linux_linkage_audit`. Passed `linux-debug` 87/87 (86 pass + 1 skip), `linux-asan` 87/87 (0 leaks), `linux-tsan` 86/87 (0 LLGSS races; pre-existing `libcrypto.so.4`/`usrsctp` only), HIL `h264_nvenc` p50=3.45ms/p95=5.65ms/p99=6.69ms (`llgss_linux_capture_hil` skipped exit 77 in sandbox), E2E skipped (exit 77).
+- `[2026-12-25]` `87e2aa1` — **Phase 4** merged to `master` (PR #5, `af79386`): Linux `src/platform/linux/` Portal + PipeWire DMA-BUF/Audio, `ea4108c`/`0dbca5e` README & `2262d12` portability fixes.
+- `[2026-12-26]` — **Phase 5** (`phase-5-telemetry-recovery-soak`): Added bounded lock-free `LatencyHistogram`, `TelemetryRegistry` + RFC 8259 `/metrics` JSON serializer, `BitrateController` hysteresis SM, `FFmpegVideoEncoder::SetBitrate()`, `PipelineCoordinator` encoder re-init w/ exponential backoff, `WebRtcTransport` RTCP RR observer + `InjectRtcpStats()`, HUD host metrics polling, `benchmark_latency.py`, unit/fault-injection/HTTP `/metrics` tests. Passed `linux-debug` 103/103 (102 pass + 1 skip), `linux-asan` 103/103 (0 leaks), `linux-tsan` 101/103 (0 LLGSS races; pre-existing `libcrypto.so.4`/`usrsctp` only), `e2e` 2/2 (1 pass + 1 skip), `hil` 2/2 (`h264_nvenc` p50=3.99ms/p95=5.26ms/p99=5.92ms, 1 skip), 15s benchmark smoke (0.0% RSS growth).
 
 ## LG webOS Phase 0 Findings
 - **TLS / Signaling:** Self-signed HTTPS/WSS (`:8443`) works after accepting the TV browser cert prompt. *(Confirm whether plain HTTP/WS `:8080` also works when locking Phase 3 signaling defaults.)*
@@ -86,8 +88,8 @@
 - **Audio & Recovery:** 48 kHz stereo Opus plays cleanly; page reload/reconnect cleans up and recovers without restarting the probe. LG webOS answers `64001f` (High L3.1 send cap) under `level-asymmetry-allowed=1` to our `64002a` offer while `H264ProfileFromLevelId` selects `kHigh` L4.2; keep `disableAutoNegotiation = true` in `BuildRtcConfiguration()`.
 
 ## Current State & Next Steps
-- **Done:** Docs, Phase 0 (`a2ca022`), Phase 1 (`3d70387`), Phase 2 (`c19e5cc`), Phase 3 (`155af18`), and Phase 4 (`phase-4-linux-capture-adapter`, ready for review).
-- **Next:** Run `llgss_pipewire_audio_loopback` + `llgss_linux_capture_hil` on host Wayland/PipeWire session, manual LG webOS live desktop smoke check, install Playwright for E2E (optional), commit/push/merge Phase 4 PR, then start **Phase 5** (`/metrics`, adaptive bitrate controller, 30-min soak).
+- **Done:** Docs, Phase 0 (`a2ca022`), Phase 1 (`3d70387`), Phase 2 (`c19e5cc`), Phase 3 (`155af18`), Phase 4 (`87e2aa1`), and Phase 5 (`phase-5-telemetry-recovery-soak`, ready for review).
+- **Next:** Run 30-min soak (`benchmark_latency.py --soak` w/ browser/TV), manual LG webOS HUD check (toggle `M`), commit/push/merge Phase 5 PR, then start **Phase 6** (Windows DXGI + WASAPI adapter).
 
 ## Maintenance Rules for Agents
 - Keep this file **under ~100 lines**; summarize/prune stale details instead of appending endlessly.
