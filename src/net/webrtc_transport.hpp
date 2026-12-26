@@ -13,6 +13,7 @@
 
 #include "core/audio_types.hpp"
 #include "core/network_config.hpp"
+#include "core/telemetry.hpp"
 #include "core/video_types.hpp"
 
 namespace llgss::net {
@@ -39,6 +40,7 @@ struct WebRtcTransportConfig {
     uint8_t audio_payload_type = 111;
     bool create_input_datachannel = true; // Reserved v2 unordered/unreliable DataChannel hook
     std::string bind_address;             // Optional ICE bindAddress (e.g. "127.0.0.1" for loopback)
+    core::TelemetryRegistry* telemetry = nullptr; // Optional non-owning telemetry sink
 };
 
 struct WebRtcTransportCallbacks {
@@ -47,6 +49,7 @@ struct WebRtcTransportCallbacks {
     std::function<void(rtc::PeerConnection::State state)> on_state_change;
     std::function<void(rtc::PeerConnection::IceState state)> on_ice_state_change;
     std::function<void()> on_keyframe_requested;
+    std::function<void(double rtt_ms, double packet_loss_pct)> on_rtcp_stats;
     std::function<void(std::string profile_level_id, int payload_type)> on_negotiated_profile;
     std::function<void(std::shared_ptr<rtc::DataChannel> channel)> on_input_data_channel;
 };
@@ -58,6 +61,9 @@ struct WebRtcTransportStats {
     uint64_t rejected_candidates = 0;
     uint64_t sps_profile_checks = 0;
     uint64_t sps_profile_mismatches = 0;
+    uint64_t rtcp_reports_received = 0;
+    double rtcp_rtt_ms = 0.0;
+    double rtcp_packet_loss_pct = 0.0;
 };
 
 /// Platform-agnostic WebRTC sender transport built on `libdatachannel` v0.25.0.
@@ -93,6 +99,10 @@ public:
     /// Packetizes and sends an Opus audio frame (48 kHz RTP timestamp from `pts_us`).
     [[nodiscard]] bool SendAudioPacket(const core::EncodedAudioPacket& pkt);
 
+    /// Injectable seam for deterministic RTCP RTT / packet-loss fault-injection tests.
+    /// Updates transport stats, telemetry (if wired), and invokes `on_rtcp_stats`.
+    void InjectRtcpStats(double rtt_ms, double packet_loss_pct);
+
     /// Idempotent, race-free teardown of callbacks, tracks, DataChannel, and PeerConnection.
     void Close() noexcept;
 
@@ -110,7 +120,12 @@ private:
         std::mutex mutex;
         std::atomic<bool> alive{true};
         WebRtcTransportCallbacks callbacks;
+        core::TelemetryRegistry* telemetry = nullptr;
         std::atomic<uint64_t> keyframe_requests{0};
+        std::atomic<uint64_t> rtcp_reports_received{0};
+        std::atomic<uint64_t> last_rtcp_rtt_us{0};
+        std::atomic<uint64_t> last_rtcp_loss_ppm{0};
+        std::atomic<uint64_t> last_rtcp_report_us{0};
     };
 
     WebRtcTransportConfig config_;
@@ -133,6 +148,7 @@ private:
     std::atomic<uint64_t> rejected_candidates_{0};
     std::atomic<uint64_t> sps_profile_checks_{0};
     std::atomic<uint64_t> sps_profile_mismatches_{0};
+    std::atomic<uint64_t> last_rtt_poll_us_{0};
 };
 
 } // namespace llgss::net

@@ -61,6 +61,15 @@ public:
     /// Requests an immediate IDR keyframe with inline SPS/PPS on the next `Encode()` call.
     void RequestKeyframe() override;
 
+    /// Dynamically updates CBR target bitrate (reconfigures bit_rate/rc_max_rate/rc_min_rate/
+    /// rc_buffer_size in-place where supported, or seamlessly re-initializes the codec session
+    /// without touching the capture portal).
+    bool SetBitrate(uint32_t bitrate_kbps) override;
+
+    [[nodiscard]] bool IsRecoverableError() const noexcept override {
+        return last_dmabuf_rejected_;
+    }
+
     /// Releases all FFmpeg resources immediately via RAII.
     void Shutdown() noexcept;
 

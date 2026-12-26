@@ -592,6 +592,25 @@ bool SignalingServer::SendAudioPacket(const core::EncodedAudioPacket& pkt) {
     return transport->SendAudioPacket(pkt);
 }
 
+void SignalingServer::InjectRtcpStats(double rtt_ms, double packet_loss_pct) {
+    std::shared_ptr<WebRtcTransport> transport;
+    {
+        std::lock_guard<std::mutex> lock(session_mutex_);
+        if (!active_session_ || active_session_->closed.load(std::memory_order_acquire)) {
+            return;
+        }
+        transport = active_session_->transport;
+    }
+    if (transport) {
+        transport->InjectRtcpStats(rtt_ms, packet_loss_pct);
+    } else if (config_.telemetry != nullptr) {
+        config_.telemetry->SetRtcpStats(rtt_ms, packet_loss_pct);
+        if (callbacks_.on_rtcp_stats) {
+            callbacks_.on_rtcp_stats(rtt_ms, packet_loss_pct);
+        }
+    }
+}
+
 bool SignalingServer::has_active_session() const noexcept {
     std::lock_guard<std::mutex> lock(session_mutex_);
     return active_session_ != nullptr && !active_session_->closed.load(std::memory_order_acquire);
@@ -829,6 +848,17 @@ void SignalingServer::HandleHttpRequest(ClientConn& conn, const std::string& raw
         return;
     }
 
+    if (head->path == "/metrics") {
+        const core::TelemetrySnapshot snap = (config_.telemetry != nullptr)
+                                                 ? config_.telemetry->Snapshot()
+                                                 : core::TelemetrySnapshot{};
+        const std::string body = core::SerializeTelemetryJson(snap);
+        const std::string resp =
+            FormatHttpResponse(200, "OK", "application/json; charset=utf-8", body);
+        conn.WriteAll(resp.data(), resp.size());
+        return;
+    }
+
     const auto asset = ResolveStaticAssetPath(config_.web_dir, head->target);
     if (!asset) {
         const std::string resp = FormatHttpResponse(404, "Not Found", "text/plain", "Not Found");
@@ -895,6 +925,7 @@ void SignalingServer::HandleWebSocket(std::shared_ptr<ClientConn> conn) {
             rtc_cfg.requested_profile = peek.message.profile;
             rtc_cfg.video_bitrate_kbps = config_.video_bitrate_kbps;
             rtc_cfg.bind_address = config_.bind_address;
+            rtc_cfg.telemetry = config_.telemetry;
 
             std::weak_ptr<ActiveSession> weak_session = new_session;
             WebRtcTransportCallbacks rtc_cbs;
@@ -960,11 +991,24 @@ void SignalingServer::HandleWebSocket(std::shared_ptr<ClientConn> conn) {
                     callbacks_.on_keyframe_requested();
                 }
             };
+            rtc_cbs.on_rtcp_stats = [this, weak_session](double rtt_ms, double loss_pct) {
+                auto s = weak_session.lock();
+                if (!s || s->closed.load(std::memory_order_acquire)) {
+                    return;
+                }
+                if (callbacks_.on_rtcp_stats) {
+                    callbacks_.on_rtcp_stats(rtt_ms, loss_pct);
+                }
+            };
 
             new_session->transport = std::make_shared<WebRtcTransport>(rtc_cfg, std::move(rtc_cbs));
             ReplaceSession(new_session);
             session = new_session;
-            sessions_started_.fetch_add(1, std::memory_order_relaxed);
+            const uint64_t session_num =
+                sessions_started_.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (session_num > 1 && config_.telemetry != nullptr) {
+                config_.telemetry->IncrementSessionReconnectCount(1);
+            }
 
             if (!new_session->transport->StartOffer()) {
                 conn->WsSendText(SerializeError("failed to start WebRTC offer"));
@@ -1012,6 +1056,9 @@ void SignalingServer::HandleWebSocket(std::shared_ptr<ClientConn> conn) {
 
             case SignalingMessageType::kKeyframeRequest:
                 keyframe_requests_.fetch_add(1, std::memory_order_relaxed);
+                if (config_.telemetry != nullptr) {
+                    config_.telemetry->IncrementPliCount(1);
+                }
                 if (callbacks_.on_keyframe_requested) {
                     callbacks_.on_keyframe_requested();
                 }

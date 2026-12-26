@@ -327,6 +327,60 @@ void FFmpegVideoEncoder::RequestKeyframe() {
     keyframe_requested_.store(true, std::memory_order_release);
 }
 
+bool FFmpegVideoEncoder::SetBitrate(uint32_t bitrate_kbps) {
+    if (bitrate_kbps == 0) {
+        last_error_ = "Invalid bitrate_kbps (must be > 0)";
+        return false;
+    }
+    if (!initialized_ || !impl_ || !impl_->session.ctx) {
+        last_error_ = "FFmpegVideoEncoder is not initialized";
+        return false;
+    }
+    if (config_.bitrate_kbps == bitrate_kbps) {
+        return true;
+    }
+
+    VideoEncoderConfig new_cfg = config_;
+    new_cfg.bitrate_kbps = bitrate_kbps;
+    const uint64_t new_bps = new_cfg.BitrateBps();
+    const int new_vbv_bits = static_cast<int>(new_cfg.VbvBufferSizeBits());
+
+    // Try fast in-place CBR parameter update on backends that support dynamic rate control.
+    if (active_backend_ == VideoEncoderBackend::kNvenc) {
+        AVCodecContext* ctx = impl_->session.ctx.get();
+        ctx->bit_rate = static_cast<int64_t>(new_bps);
+        ctx->rc_max_rate = static_cast<int64_t>(new_bps);
+        ctx->rc_min_rate = static_cast<int64_t>(new_bps);
+        ctx->rc_buffer_size = new_vbv_bits;
+        config_.bitrate_kbps = bitrate_kbps;
+        active_params_.bit_rate_bps = static_cast<int64_t>(new_bps);
+        active_params_.rc_max_rate_bps = static_cast<int64_t>(new_bps);
+        active_params_.rc_min_rate_bps = static_cast<int64_t>(new_bps);
+        active_params_.rc_buffer_size_bits = new_vbv_bits;
+        return true;
+    }
+
+    // Backends like libx264/VA-API bake VBV/CBR options at avcodec_open2(); cleanly re-open
+    // the exact active backend with the new bitrate (forces IDR on next frame, never drops portal).
+    const VideoEncoderConfig saved_cfg = config_;
+    const BuiltEncoderParams saved_params = active_params_;
+    const VideoEncoderBackend saved_backend = active_backend_;
+
+    new_cfg.preferred_backend = active_backend_;
+    if (Initialize(new_cfg, nullptr)) {
+        return true;
+    }
+
+    // Best-effort restore of previous bitrate session so streaming continues uninterrupted.
+    const std::string reinit_err = last_error_;
+    VideoEncoderConfig restore_cfg = saved_cfg;
+    restore_cfg.preferred_backend = saved_backend;
+    (void)Initialize(restore_cfg, nullptr);
+    last_error_ = "SetBitrate re-init failed: " + reinit_err;
+    (void)saved_params;
+    return false;
+}
+
 bool FFmpegVideoEncoder::Encode(const core::GpuFrame& frame, core::EncodedPacket& out_pkt) {
     out_pkt = {};
     last_dmabuf_rejected_ = false;

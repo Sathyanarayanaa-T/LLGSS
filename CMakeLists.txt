@@ -195,6 +195,9 @@ target_link_libraries(llgss_media_deps INTERFACE
 # Phase 1 shared platform-agnostic core library
 # ------------------------------------------------------------------------------
 add_library(llgss_core STATIC
+    src/core/latency_histogram.cpp
+    src/core/telemetry.cpp
+    src/core/bitrate_controller.cpp
     src/core/pipeline_coordinator.cpp
 )
 target_include_directories(llgss_core
@@ -367,6 +370,9 @@ if(LLGSS_BUILD_TESTS)
         tests/unit/test_pipeline_coordinator.cpp
         tests/unit/test_synthetic_fakes.cpp
         tests/unit/test_network_config.cpp
+        tests/unit/test_latency_histogram.cpp
+        tests/unit/test_bitrate_controller.cpp
+        tests/unit/test_telemetry.cpp
     )
     target_link_libraries(llgss_core_tests PRIVATE
         llgss_core
@@ -442,6 +448,7 @@ if(LLGSS_BUILD_TESTS)
 
     add_executable(llgss_net_integration_tests
         tests/integration/test_webrtc_loopback.cpp
+        tests/integration/test_phase5_fault_injection.cpp
     )
     target_link_libraries(llgss_net_integration_tests PRIVATE
         llgss_net
@@ -567,6 +574,23 @@ if(LLGSS_BUILD_TESTS)
                 LABELS "e2e"
                 SKIP_RETURN_CODE 77
                 TIMEOUT 60
+            )
+
+            add_test(
+                NAME llgss_e2e_latency_smoke
+                COMMAND ${PYTHON3_EXECUTABLE}
+                    ${CMAKE_SOURCE_DIR}/tests/e2e/benchmark_latency.py
+                    --binary $<TARGET_FILE:llgss>
+                    --web-dir ${CMAKE_SOURCE_DIR}/web
+                    --no-browser
+                    --duration-sec 5
+                    --interval-sec 1
+                    --warmup-sec 1
+            )
+            set_tests_properties(llgss_e2e_latency_smoke PROPERTIES
+                LABELS "e2e"
+                SKIP_RETURN_CODE 77
+                TIMEOUT 30
             )
         endif()
     endif()

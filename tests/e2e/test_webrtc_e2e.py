@@ -82,6 +82,7 @@ def main() -> int:
                 args=[
                     "--autoplay-policy=no-user-gesture-required",
                     "--use-fake-ui-for-media-stream",
+                    "--disable-features=WebRtcHideLocalIpsWithMdns",
                     "--no-sandbox",
                 ],
             )

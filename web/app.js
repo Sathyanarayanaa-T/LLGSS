@@ -15,12 +15,19 @@
   var statFrames = document.getElementById("statFrames");
   var statAudio = document.getElementById("statAudio");
   var statProfile = document.getElementById("statProfile");
+  var statHostCap = document.getElementById("statHostCap");
+  var statHostEnc = document.getElementById("statHostEnc");
+  var statBitrate = document.getElementById("statBitrate");
+  var statEncoder = document.getElementById("statEncoder");
+  var statZeroCopy = document.getElementById("statZeroCopy");
+  var statPliIdr = document.getElementById("statPliIdr");
 
   var ws = null;
   var pc = null;
   var remoteStream = null;
   var reconnectTimer = null;
   var statsTimer = null;
+  var metricsTimer = null;
   var reconnectDelayMs = 1000;
   var maxReconnectDelayMs = 8000;
   var destroyed = false;
@@ -106,6 +113,55 @@
       p.catch(function () {});
     }
     unmuteBtn.classList.add("hidden");
+  }
+
+  function pollHostMetrics() {
+    if (!hud || hud.classList.contains("hidden") || typeof fetch !== "function") {
+      return;
+    }
+    fetch("/metrics", { cache: "no-store" }).then(function (resp) {
+      if (!resp || !resp.ok) {
+        return null;
+      }
+      return resp.json();
+    }).then(function (m) {
+      if (!m) {
+        return;
+      }
+      if (typeof m.capture_ms_p95 === "number") {
+        setText(statHostCap, m.capture_ms_p95.toFixed(2) + " ms");
+      }
+      if (typeof m.encode_ms_p95 === "number") {
+        setText(statHostEnc, m.encode_ms_p95.toFixed(2) + " ms");
+      }
+      if (typeof m.current_bitrate_kbps === "number") {
+        setText(statBitrate, (m.current_bitrate_kbps / 1000).toFixed(1) + " Mbps");
+      }
+      if (typeof m.active_encoder === "string" && m.active_encoder.length > 0) {
+        setText(statEncoder, m.active_encoder);
+      }
+      if (typeof m.zero_copy_active === "boolean") {
+        setText(statZeroCopy, m.zero_copy_active ? "yes" : "no");
+      }
+      if (typeof m.pli_count === "number" && typeof m.idr_count === "number") {
+        setText(statPliIdr, m.pli_count + " / " + m.idr_count);
+      }
+    }).catch(function () {});
+  }
+
+  function startMetricsPolling() {
+    if (metricsTimer) {
+      clearInterval(metricsTimer);
+    }
+    pollHostMetrics();
+    metricsTimer = setInterval(pollHostMetrics, 1000);
+  }
+
+  function stopMetricsPolling() {
+    if (metricsTimer) {
+      clearInterval(metricsTimer);
+      metricsTimer = null;
+    }
   }
 
   function cleanupPeer() {
@@ -350,6 +406,11 @@
 
   toggleHudBtn.addEventListener("click", function () {
     hud.classList.toggle("hidden");
+    if (hud.classList.contains("hidden")) {
+      stopMetricsPolling();
+    } else {
+      startMetricsPolling();
+    }
   });
 
   keyframeBtn.addEventListener("click", function () {
@@ -361,6 +422,11 @@
   window.addEventListener("keydown", function (ev) {
     if (ev.key === "m" || ev.key === "M") {
       hud.classList.toggle("hidden");
+      if (hud.classList.contains("hidden")) {
+        stopMetricsPolling();
+      } else {
+        startMetricsPolling();
+      }
     } else if ((ev.key === "Enter" || ev.key === " ") && !unmuteBtn.classList.contains("hidden")) {
       unmuteAudio();
     }
@@ -368,6 +434,7 @@
 
   window.addEventListener("beforeunload", function () {
     destroyed = true;
+    stopMetricsPolling();
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
@@ -381,5 +448,8 @@
     }
   });
 
+  if (hud && !hud.classList.contains("hidden")) {
+    startMetricsPolling();
+  }
   connect();
 })();

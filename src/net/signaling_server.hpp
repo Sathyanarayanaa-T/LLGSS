@@ -12,6 +12,7 @@
 
 #include "core/audio_types.hpp"
 #include "core/network_config.hpp"
+#include "core/telemetry.hpp"
 #include "core/video_types.hpp"
 #include "net/tls_cert.hpp"
 
@@ -25,12 +26,14 @@ struct SignalingServerConfig {
     uint32_t video_bitrate_kbps = 18000;
     bool enable_http = true;
     bool enable_tls = true;
+    core::TelemetryRegistry* telemetry = nullptr; // Optional non-owning telemetry source
 };
 
 struct SignalingServerCallbacks {
     std::function<void(const std::string& profile_level_id, int payload_type)> on_session_connected;
     std::function<void()> on_session_disconnected;
     std::function<void()> on_keyframe_requested;
+    std::function<void(double rtt_ms, double packet_loss_pct)> on_rtcp_stats;
 };
 
 struct SignalingServerStats {
@@ -67,6 +70,9 @@ public:
 
     /// Forwards an encoded Opus packet to the currently connected WebRTC peer (if any).
     [[nodiscard]] bool SendAudioPacket(const core::EncodedAudioPacket& pkt);
+
+    /// Injectable RTCP stats hook forwarded to the active `WebRtcTransport` (for testing).
+    void InjectRtcpStats(double rtt_ms, double packet_loss_pct);
 
     [[nodiscard]] bool is_running() const noexcept {
         return running_.load(std::memory_order_acquire);

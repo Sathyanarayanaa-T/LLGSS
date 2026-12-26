@@ -1,10 +1,15 @@
 #include "net/webrtc_transport.hpp"
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
 #include <sstream>
 #include <utility>
 #include <vector>
 
 #include "codec/h264_annexb.hpp"
+#include "core/clock.hpp"
 #include "net/rtp_timestamp.hpp"
 #include "net/sdp_profile.hpp"
 
@@ -12,10 +17,121 @@ namespace llgss::net {
 namespace {
 
 constexpr std::string_view kInputDataChannelLabel = "llgss-input";
+constexpr double kPpmScale = 10'000.0; // 1.0% = 10,000 ppm
+constexpr uint64_t kRttPollIntervalUs = 250'000ULL;
+constexpr uint64_t kNtpUnixEpochOffsetSec = 2'208'988'800ULL;
+
+uint64_t CurrentNtpTime64() noexcept {
+    using namespace std::chrono;
+    const auto now = system_clock::now().time_since_epoch();
+    const auto secs = duration_cast<seconds>(now);
+    const auto nsecs = duration_cast<nanoseconds>(now - secs);
+    const uint64_t ntp_sec = static_cast<uint64_t>(secs.count()) + kNtpUnixEpochOffsetSec;
+    const uint64_t ntp_frac =
+        (static_cast<uint64_t>(nsecs.count()) * (1ULL << 32)) / 1'000'000'000ULL;
+    return (ntp_sec << 32) | (ntp_frac & 0xFFFFFFFFULL);
+}
 
 bool IsValidVideoTrackOpen(const std::shared_ptr<rtc::Track>& track) noexcept {
     return track != nullptr && track->isOpen();
 }
+
+void StoreRtcpStats(double rtt_ms,
+                    double loss_pct,
+                    std::atomic<uint64_t>& out_rtt_us,
+                    std::atomic<uint64_t>& out_loss_ppm,
+                    double& clean_rtt,
+                    double& clean_loss) noexcept {
+    clean_rtt = std::isfinite(rtt_ms) ? std::max(0.0, rtt_ms) : 0.0;
+    clean_loss = std::isfinite(loss_pct) ? std::clamp(loss_pct, 0.0, 100.0) : 0.0;
+    out_rtt_us.store(static_cast<uint64_t>(std::llround(std::min(clean_rtt, 1.0e7) * 1000.0)),
+                     std::memory_order_relaxed);
+    out_loss_ppm.store(static_cast<uint64_t>(std::llround(clean_loss * kPpmScale)),
+                       std::memory_order_relaxed);
+}
+
+class RtcpReportObserver final : public rtc::MediaHandler {
+public:
+    using ReportCallback = std::function<void(bool has_rtt, double rtt_ms, double loss_pct)>;
+
+    RtcpReportObserver(rtc::SSRC video_ssrc, ReportCallback cb)
+        : video_ssrc_(video_ssrc), on_report_(std::move(cb)) {}
+
+    void incoming(rtc::message_vector& messages, const rtc::message_callback& /*send*/) override {
+        if (!on_report_) {
+            return;
+        }
+        for (const auto& msg : messages) {
+            if (!msg || msg->size() < sizeof(rtc::RtcpHeader) || !rtc::IsRtcp(*msg)) {
+                continue;
+            }
+            const auto* base = reinterpret_cast<const uint8_t*>(msg->data());
+            const std::size_t total = msg->size();
+            std::size_t offset = 0;
+
+            while (offset + sizeof(rtc::RtcpHeader) <= total) {
+                rtc::RtcpHeader hdr{};
+                std::memcpy(&hdr, base + offset, sizeof(hdr));
+                if (hdr.version() != 2U) {
+                    break;
+                }
+                const std::size_t pkt_len = hdr.lengthInBytes();
+                if (pkt_len < sizeof(rtc::RtcpHeader) || offset + pkt_len > total) {
+                    break;
+                }
+
+                const uint8_t pt = hdr.payloadType();
+                const uint8_t rc = hdr.reportCount();
+                std::size_t blocks_offset = 0;
+                if (pt == 201U) {
+                    blocks_offset = offset + sizeof(rtc::RtcpHeader) + 4U; // sender SSRC
+                } else if (pt == 200U) {
+                    blocks_offset = offset + sizeof(rtc::RtcpHeader) + 24U; // sender SSRC + SR info
+                }
+
+                if (blocks_offset > 0 && rc > 0) {
+                    const std::size_t pkt_end = offset + pkt_len;
+                    for (uint8_t i = 0; i < rc; ++i) {
+                        const std::size_t rb_off =
+                            blocks_offset + static_cast<std::size_t>(i) * sizeof(rtc::RtcpReportBlock);
+                        if (rb_off + sizeof(rtc::RtcpReportBlock) > pkt_end) {
+                            break;
+                        }
+                        rtc::RtcpReportBlock rb{};
+                        std::memcpy(&rb, base + rb_off, sizeof(rb));
+                        if (rb.getSSRC() != video_ssrc_) {
+                            continue;
+                        }
+                        const double loss_pct =
+                            static_cast<double>(rb.getFractionLost()) * (100.0 / 256.0);
+                        bool has_rtt = false;
+                        double rtt_ms = 0.0;
+                        const uint64_t lsr_ntp = rb.getNTPOfSR();
+                        if (lsr_ntp != 0) {
+                            const uint32_t now_mid32 =
+                                static_cast<uint32_t>((CurrentNtpTime64() >> 16) & 0xFFFFFFFFULL);
+                            const uint32_t lsr_mid32 =
+                                static_cast<uint32_t>((lsr_ntp >> 16) & 0xFFFFFFFFULL);
+                            const uint32_t dlsr = rb.delaySinceSR();
+                            const uint32_t diff = now_mid32 - lsr_mid32;
+                            if (diff >= dlsr && (diff - dlsr) < (60U * 65536U)) {
+                                rtt_ms = static_cast<double>(diff - dlsr) * (1000.0 / 65536.0);
+                                has_rtt = true;
+                            }
+                        }
+                        on_report_(has_rtt, rtt_ms, loss_pct);
+                    }
+                }
+
+                offset += pkt_len;
+            }
+        }
+    }
+
+private:
+    rtc::SSRC video_ssrc_;
+    ReportCallback on_report_;
+};
 
 } // namespace
 
@@ -75,6 +191,7 @@ WebRtcTransport::WebRtcTransport(WebRtcTransportConfig config, WebRtcTransportCa
     negotiated_profile_ = advertised.front();
     negotiated_pt_.store(config_.video_payload_type, std::memory_order_release);
     cb_guard_->callbacks = std::move(callbacks);
+    cb_guard_->telemetry = config_.telemetry;
 }
 
 WebRtcTransport::~WebRtcTransport() {
@@ -175,14 +292,64 @@ bool WebRtcTransport::StartOffer() {
             }
             guard->keyframe_requests.fetch_add(1, std::memory_order_relaxed);
             std::function<void()> cb;
+            core::TelemetryRegistry* telemetry = nullptr;
             {
                 std::lock_guard<std::mutex> cblock(guard->mutex);
                 cb = guard->callbacks.on_keyframe_requested;
+                telemetry = guard->telemetry;
+            }
+            if (telemetry != nullptr) {
+                telemetry->IncrementPliCount(1);
             }
             if (cb) {
                 cb();
             }
         }));
+        video_track->chainMediaHandler(std::make_shared<RtcpReportObserver>(
+            config_.video_ssrc,
+            [guard, weak_pc = std::weak_ptr<rtc::PeerConnection>(pc)](
+                bool has_rtt, double rtt_ms, double loss_pct) {
+                if (!guard->alive.load(std::memory_order_acquire)) {
+                    return;
+                }
+                double effective_rtt = rtt_ms;
+                if (!has_rtt) {
+                    if (auto locked_pc = weak_pc.lock()) {
+                        if (auto pc_rtt = locked_pc->rtt(); pc_rtt.has_value()) {
+                            effective_rtt = static_cast<double>(pc_rtt->count());
+                        } else {
+                            effective_rtt =
+                                static_cast<double>(
+                                    guard->last_rtcp_rtt_us.load(std::memory_order_relaxed)) /
+                                1000.0;
+                        }
+                    }
+                }
+                double clean_rtt = 0.0;
+                double clean_loss = 0.0;
+                StoreRtcpStats(effective_rtt,
+                               loss_pct,
+                               guard->last_rtcp_rtt_us,
+                               guard->last_rtcp_loss_ppm,
+                               clean_rtt,
+                               clean_loss);
+                guard->rtcp_reports_received.fetch_add(1, std::memory_order_relaxed);
+                guard->last_rtcp_report_us.store(core::NowUs(), std::memory_order_relaxed);
+
+                std::function<void(double, double)> cb;
+                core::TelemetryRegistry* telemetry = nullptr;
+                {
+                    std::lock_guard<std::mutex> cblock(guard->mutex);
+                    cb = guard->callbacks.on_rtcp_stats;
+                    telemetry = guard->telemetry;
+                }
+                if (telemetry != nullptr) {
+                    telemetry->SetRtcpStats(clean_rtt, clean_loss);
+                }
+                if (cb) {
+                    cb(clean_rtt, clean_loss);
+                }
+            }));
 
         // Audio track: Opus 48 kHz stereo.
         rtc::Description::Audio audio_desc("audio", rtc::Description::Direction::SendOnly);
@@ -338,13 +505,74 @@ bool WebRtcTransport::SendVideoPacket(const core::EncodedPacket& pkt) {
     info.isKeyFrame = pkt.is_keyframe;
 
     try {
+        const uint64_t t0 = core::NowUs();
         track->sendFrame(reinterpret_cast<const rtc::byte*>(pkt.annexb_data.data()),
                          pkt.annexb_data.size(),
                          std::move(info));
+        const uint64_t packetize_us = core::NowUs() - t0;
         video_packets_sent_.fetch_add(1, std::memory_order_relaxed);
+        if (cb_guard_->telemetry != nullptr) {
+            cb_guard_->telemetry->RecordPacketizeUs(packetize_us);
+        }
+
+        const uint64_t now_us = core::NowUs();
+        uint64_t prev_poll = last_rtt_poll_us_.load(std::memory_order_relaxed);
+        if (now_us >= prev_poll + kRttPollIntervalUs &&
+            last_rtt_poll_us_.compare_exchange_strong(prev_poll, now_us, std::memory_order_relaxed)) {
+            std::shared_ptr<rtc::PeerConnection> pc_copy;
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                pc_copy = pc_;
+            }
+            if (pc_copy && cb_guard_->alive.load(std::memory_order_acquire)) {
+                if (auto pc_rtt = pc_copy->rtt(); pc_rtt.has_value()) {
+                    const uint64_t last_rep =
+                        cb_guard_->last_rtcp_report_us.load(std::memory_order_relaxed);
+                    // Only overwrite RTT if no fresh RTCP RR report arrived in the last 2 s.
+                    if (now_us > last_rep + 2'000'000ULL) {
+                        const double rtt_ms = static_cast<double>(pc_rtt->count());
+                        const double loss_pct =
+                            static_cast<double>(
+                                cb_guard_->last_rtcp_loss_ppm.load(std::memory_order_relaxed)) /
+                            kPpmScale;
+                        InjectRtcpStats(rtt_ms, loss_pct);
+                    }
+                }
+            }
+        }
         return true;
     } catch (...) {
         return false;
+    }
+}
+
+void WebRtcTransport::InjectRtcpStats(double rtt_ms, double packet_loss_pct) {
+    if (!cb_guard_->alive.load(std::memory_order_acquire)) {
+        return;
+    }
+    double clean_rtt = 0.0;
+    double clean_loss = 0.0;
+    StoreRtcpStats(rtt_ms,
+                   packet_loss_pct,
+                   cb_guard_->last_rtcp_rtt_us,
+                   cb_guard_->last_rtcp_loss_ppm,
+                   clean_rtt,
+                   clean_loss);
+    cb_guard_->rtcp_reports_received.fetch_add(1, std::memory_order_relaxed);
+    cb_guard_->last_rtcp_report_us.store(core::NowUs(), std::memory_order_relaxed);
+
+    std::function<void(double, double)> cb;
+    core::TelemetryRegistry* telemetry = nullptr;
+    {
+        std::lock_guard<std::mutex> cblock(cb_guard_->mutex);
+        cb = cb_guard_->callbacks.on_rtcp_stats;
+        telemetry = cb_guard_->telemetry;
+    }
+    if (telemetry != nullptr) {
+        telemetry->SetRtcpStats(clean_rtt, clean_loss);
+    }
+    if (cb) {
+        cb(clean_rtt, clean_loss);
     }
 }
 
@@ -385,6 +613,7 @@ void WebRtcTransport::Close() noexcept {
     {
         std::lock_guard<std::mutex> cblock(cb_guard_->mutex);
         cb_guard_->callbacks = {};
+        cb_guard_->telemetry = nullptr;
     }
 
     std::shared_ptr<rtc::PeerConnection> pc;
@@ -459,6 +688,13 @@ WebRtcTransportStats WebRtcTransport::Stats() const noexcept {
         .rejected_candidates = rejected_candidates_.load(std::memory_order_acquire),
         .sps_profile_checks = sps_profile_checks_.load(std::memory_order_acquire),
         .sps_profile_mismatches = sps_profile_mismatches_.load(std::memory_order_acquire),
+        .rtcp_reports_received = cb_guard_->rtcp_reports_received.load(std::memory_order_acquire),
+        .rtcp_rtt_ms = static_cast<double>(
+                           cb_guard_->last_rtcp_rtt_us.load(std::memory_order_acquire)) /
+                       1000.0,
+        .rtcp_packet_loss_pct =
+            static_cast<double>(cb_guard_->last_rtcp_loss_ppm.load(std::memory_order_acquire)) /
+            kPpmScale,
     };
 }
 
