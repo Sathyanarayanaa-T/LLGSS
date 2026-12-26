@@ -15,7 +15,7 @@ Linux end-to-end streaming works today (video, desktop audio, A/V sync, and auto
 | Phase 2 | `FFmpegVideoEncoder`, `OpusAudioEncoder`, runtime GPU probing (`NVENC` -> `VA-API` -> `libx264`) | Done |
 | Phase 3 | `libdatachannel` WebRTC transport, HTTP/HTTPS/WS/WSS signaling server, vanilla HTML5/JS client | Done |
 | Phase 4 | Linux capture adapter: XDG Desktop Portal (`sd-bus`) + PipeWire (`DMA-BUF` / `SHM`) video & monitor audio | Done |
-| Phase 5 | `/metrics` JSON telemetry endpoint, adaptive bitrate controller, GPU-reset recovery, 30-min soak harness | Planned |
+| Phase 5 | `/metrics` JSON telemetry endpoint, adaptive bitrate controller, GPU-reset recovery, 30-min soak harness | Done |
 | Phase 6 | Windows capture adapter: DXGI Desktop Duplication (`ID3D11Texture2D`) + WASAPI loopback audio | Planned |
 | Phase 7 | Cross-distro packaging (AppImage/Flatpak, Windows ZIP) & GitHub Actions CI matrix | Planned |
 
@@ -25,8 +25,10 @@ Linux end-to-end streaming works today (video, desktop audio, A/V sync, and auto
 - **PipeWire** desktop monitor audio capture at **48 kHz stereo** (`F32`/`S16` → 10 ms `int16_t` PCM blocks with sample-accurate timestamps and burst headroom for 1024–2048 sample quanta) encoded with **Opus** (128 kbps CBR, `OPUS_APPLICATION_RESTRICTED_LOWDELAY`).
 - Runtime hardware encoder probing (**`h264_nvenc` → `h264_vaapi` → `libx264`**) with 0 B-frames, `rc-lookahead=0`, single-frame VBV, infinite GOP (IDR on RTCP PLI), and H.264 SPS `profile-level-id` verification.
 - Embedded **HTTP/WS (`:8080`)** and self-signed **HTTPS/WSS (`:8443`)** signaling server with LAN-only RFC1918 peer filtering and bounded WebRTC UDP port range (`50000–50031`).
-- Zero-dependency HTML5/JS client (`web/`) with full-screen `<video>`, auto-reconnect, low-latency receiver hints (`playoutDelayHint = 0`, `jitterBufferTarget = 0`), and a toggleable HUD (`m` key) showing FPS, jitter-buffer delay, resolution, decoded frames, audio state, and negotiated H.264 profile.
-- Headless **`--synthetic`** mode (1080p60 NV12 color-bar barcode + 440 Hz stereo sine wave) for testing without a Wayland session or GPU.
+- Zero-dependency HTML5/JS client (`web/`) with full-screen `<video>`, auto-reconnect, low-latency receiver hints (`playoutDelayHint = 0`, `jitterBufferTarget = 0`), and a toggleable HUD (`m` key) showing FPS, jitter-buffer delay, resolution, decoded frames, audio state, negotiated H.264 profile, and live host metrics (`capture_ms_p95`, `encode_ms_p95`, bitrate, encoder, zero-copy status, PLI/IDR).
+- Lightweight **`GET /metrics`** JSON telemetry endpoint on both HTTP and HTTPS listeners backed by bounded lock-free histograms (`p50`/`p95`/`p99` for `capture_ms`, `encode_ms`, `packetize_ms`), drop/PLI/IDR/re-init/reconnect counters, bitrate state, zero-copy counts, and RTCP RTT/packet loss (`GET /health` remains unchanged).
+- **Adaptive bitrate controller** with congestion hysteresis wired to RTCP SR/RR feedback and runtime `FFmpegVideoEncoder::SetBitrate()` updates (in-place on `h264_nvenc`, seamless re-open on `libx264`/`h264_vaapi`), plus **automatic encoder re-init** with bounded exponential backoff on fatal encode errors and clean client reconnects without restarting the XDG ScreenCast portal.
+- Headless **`--synthetic`** mode (1080p60 NV12 color-bar barcode + 440 Hz stereo sine wave) and an automated latency/soak validator (`tests/e2e/benchmark_latency.py`).
 - Zero-privilege **`ufw` firewall wrapper** (`scripts/linux/run-with-firewall.sh`) so the daemon never runs as root.
 
 ### Deferred to v2 (Hooks Kept in Place)
@@ -44,7 +46,7 @@ Required tools & development libraries:
 - `libpipewire-0.3` & `libspa-0.2`
 - `libsystemd` (`sd-bus`)
 - `libdrm`
-- Optional: `readelf` (`binutils`, for linkage audits), `pactl` (for PipeWire null-sink audio loopback test), `python3` + `playwright` (for headless Chromium E2E test), `tectonic` (to rebuild documentation PDFs)
+- Optional: `readelf` (`binutils`, for linkage audits), `pactl` (for PipeWire null-sink audio loopback test), `python3` + `playwright` (for headless Chromium E2E and browser soak tests; e.g. `sudo pacman -S python-playwright && playwright install chromium` on Arch), `tectonic` (to rebuild documentation PDFs)
 
 `libdatachannel` (`v0.25.0`, bundled `libjuice`/`libsrtp`/`usrsctp`/`plog`) and GoogleTest (`v1.18.0`) are fetched automatically via CMake `FetchContent` on the first configure (requires internet access).
 
@@ -127,11 +129,19 @@ If you do not use `ufw` (or already allow those ports on your LAN), run the bina
 4. On an LG TV, enable **Game Mode** for the lowest display scanout latency.
 
 **Browser Client Controls:**
-- **`m`** key (or HUD button): toggle the live stats overlay (WS/ICE/connection state, resolution, FPS, jitter-buffer delay, decoded frame count, audio state, negotiated H.264 profile).
+- **`m`** key (or HUD button): toggle the live stats overlay (WS/ICE/connection state, resolution, FPS, jitter-buffer delay, decoded frame count, audio state, negotiated H.264 profile, and host `/metrics` telemetry polled lightly only while visible).
 - **Unmute button / `Space` / `Enter`:** unlock autoplay audio if blocked by the browser.
 - **Keyframe button:** manually request an immediate IDR keyframe.
 
-### 3. Synthetic Test Mode (No Display / Portal Needed)
+### 3. Live Telemetry (`GET /metrics`)
+
+While `llgss` is running, query JSON telemetry directly:
+```bash
+curl -s http://127.0.0.1:8080/metrics
+```
+It reports `capture_ms_{p50,p95,p99}`, `encode_ms_{p50,p95,p99}`, `packetize_ms_{p50,p95,p99}`, video/audio frame and drop counts, bitrate bounds/current value, `active_encoder`, `profile_level_id`, `capture_mode`, `zero_copy_active`/`zero_copy_frames`/`shm_fallback_frames`, `pli_count`, `idr_count`, `encoder_reinit_count`, `session_reconnect_count`, `rtcp_rtt_ms`, and `rtcp_packet_loss_pct`.
+
+### 4. Synthetic Test Mode (No Display / Portal Needed)
 
 Stream a deterministic 1080p60 NV12 color-bar test pattern with a 440 Hz stereo sine wave:
 ```bash
@@ -139,7 +149,7 @@ Stream a deterministic 1080p60 NV12 color-bar test pattern with a 440 Hz stereo 
 ```
 Then open `http://127.0.0.1:8080/` in a local browser.
 
-### 4. CLI Reference
+### 5. CLI Reference
 
 ```text
 Usage: llgss [options]
@@ -148,7 +158,7 @@ Usage: llgss [options]
   --portal-token-path <path>  Override XDG ScreenCast restore_token path
   --audio-target <node>       Override PipeWire audio target/monitor node
   --no-audio                  Disable desktop audio capture (video-only)
-  --web-dir <path>            Static web client directory (default: <repo>/web)
+  --web-dir <path>            Static web client directory (default: web)
   --bind <ip>                 Bind address (default: 0.0.0.0)
   --http-port <port>          HTTP/WS port (default: 8080, 0 = ephemeral)
   --https-port <port>         HTTPS/WSS port (default: 8443, 0 = ephemeral)
@@ -185,17 +195,40 @@ ctest --preset linux-asan -L "unit|sanitizer" --output-on-failure
 cmake --preset linux-tsan && cmake --build --preset linux-tsan
 ctest --preset linux-tsan -L "unit|sanitizer" --output-on-failure
 
-# 4. Headless Chromium E2E (skips cleanly with exit 77 if Python playwright is not installed)
+# 4. Headless Chromium E2E + /metrics smoke (llgss_e2e_webrtc skips exit 77 without playwright)
 ctest --preset linux-debug -L "e2e" --output-on-failure
 
 # 5. Hardware-in-the-Loop (live GPU encode <= 6.0 ms p95 + live Wayland/PipeWire capture)
 ctest --preset linux-release -L "hil" --output-on-failure
 ```
 
+### Latency Benchmark & 30-Minute Soak
+
+`tests/e2e/benchmark_latency.py` polls `/metrics`, tracks daemon `VmRSS`, prints live progress to `stderr` every 5 s (override with `--progress-sec N`), and writes a JSON summary report:
+
+```bash
+# Option A: Managed synthetic 30-minute soak (launches llgss --synthetic + Playwright Chromium)
+# Do not run at the same time as another llgss instance (both bind UDP 50000-50031).
+python3 tests/e2e/benchmark_latency.py \
+  --binary ./build/linux-release/llgss \
+  --web-dir ./web \
+  --duration-sec 1800 \
+  --require-browser \
+  --report-json /tmp/llgss_soak_report.json
+
+# Option B: Attach to an already-running live desktop/TV streaming daemon
+python3 tests/e2e/benchmark_latency.py \
+  --url http://127.0.0.1:8080 \
+  --pid $(pgrep -x llgss) \
+  --duration-sec 1800 \
+  --progress-sec 5 \
+  --report-json /tmp/llgss_live_soak_report.json
+```
+
 **Notes on expected test behavior:**
 - `llgss_pipewire_audio_loopback` and `llgss_linux_capture_hil` skip cleanly (exit `77`) in headless environments without a live Wayland/D-Bus/PipeWire session. Run them inside your desktop session to test live capture and verify flat FD counts across 5 start/stop cycles.
-- `llgss_e2e_webrtc` skips cleanly (exit `77`) unless Python `playwright` is installed.
-- Under `linux-tsan`, `WebRtcLoopbackTest` may report upstream data races inside uninstrumented OpenSSL 4.x (`libcrypto.so.4`) and bundled `usrsctp`; LLGSS code itself reports zero races.
+- `llgss_e2e_webrtc` skips cleanly (exit `77`) unless Python `playwright` is installed; `llgss_e2e_latency_smoke` runs a fast 5 s `/metrics` + RSS check with `--no-browser`.
+- Under `linux-tsan`, `WebRtcLoopbackTest` and `Phase5FaultInjectionTest` may report upstream data races inside uninstrumented OpenSSL 4.x (`libcrypto.so.4`) and bundled `usrsctp`; LLGSS code itself reports zero races.
 - All `*_linkage_audit` tests run `readelf -d` to guarantee `libcuda`, `libnvidia-encode`, and `libnvcuvid` are never hard-linked.
 
 ## Troubleshooting & Notes
@@ -204,6 +237,10 @@ ctest --preset linux-release -L "hil" --output-on-failure
 - **Black screen or `0 fps` on Wayland:** Run with `[llgss][pw-video]` terminal logs visible to inspect the negotiated format, modifier, and buffer state. Make sure you shared an active monitor/window in the portal prompt and are running the latest build (supports `0/1` variable/damage-driven Wayland framerates).
 - **DMA-BUF vs SHM on NVIDIA:** Direct `AV_PIX_FMT_DRM_PRIME` zero-copy import targets `h264_vaapi` (AMD/Intel/Mesa). On proprietary NVIDIA (`h264_nvenc`) or software (`libx264`), LLGSS automatically falls back to `MemFd`/SHM → `NV12` without hard-linking `libcuda`.
 - **High latency on Wi-Fi:** Try lowering bitrate (e.g. `--bitrate-kbps 10000`) and check the `jb XXms` jitter-buffer readout in the browser HUD (`m` key).
+- **Soak test flags `capture_ms_p95` or `encode_ms_p95` with 0% drops:**
+  - On live PipeWire capture, `capture_ms` currently includes `AcquireFrame()` vsync wait time (~16.7 ms p50 at 60 FPS) because `LastCaptureWorkUs()` is only wired in `SyntheticVideoCapture` so far.
+  - Under `linux-pipewire-shm` fallback (or when running headless Chromium decoding 1080p60 on the same host in `--binary` mode), `h264_nvenc` pays CPU->VRAM upload/contention (~9–12 ms p95 vs ~5.3 ms standalone HIL). Pass `--max-capture-p95-ms` / `--max-encode-p95-ms` to tune alerts for those modes.
+- **Headless Chromium loopback ICE timeout:** Loopback `recvonly` WebRTC requires `--disable-features=WebRtcHideLocalIpsWithMdns` (already enabled in `test_webrtc_e2e.py` and `benchmark_latency.py`).
 - **Firewall rules left behind after a hard kill:** Run `sudo ./scripts/linux/llgss-firewall.sh down` (only removes rules tagged `LLGSS-MANAGED`).
 - **Systemd service example:** See [scripts/linux/llgss.service.example](scripts/linux/llgss.service.example) for running LLGSS as a user service.
 
@@ -215,9 +252,9 @@ LLGSS/
 ├── CMakePresets.json              # linux-{debug,asan,tsan,release}, windows-msvc-*
 ├── cmake/                         # Linkage audit script & narrow TSan suppressions
 ├── src/
-│   ├── core/                      # Clock, video/audio interfaces, SPSC ring buffer, PipelineCoordinator, NetworkConfig
-│   ├── codec/                     # HardwareProber, FFmpegVideoEncoder, OpusAudioEncoder, H.264 Annex-B helpers
-│   ├── net/                       # WebRtcTransport, SignalingServer, SDP profile & protocol helpers, TLS cert gen
+│   ├── core/                      # Clock, interfaces, SPSC buffer, histograms, telemetry, bitrate SM, PipelineCoordinator
+│   ├── codec/                     # HardwareProber, FFmpegVideoEncoder (SetBitrate), OpusAudioEncoder, H.264 Annex-B
+│   ├── net/                       # WebRtcTransport (RTCP RR observer), SignalingServer (/metrics, /health), TLS cert gen
 │   ├── platform/linux/            # UniqueFd, SPA parser/RGB32->NV12, token store, DMA-BUF fallback, Portal & PipeWire
 │   └── main.cpp                   # Daemon CLI (--synthetic, live Linux capture flags)
 ├── web/                           # Vanilla HTML5/JS WebRTC client (index.html, app.js)
@@ -226,8 +263,8 @@ LLGSS/
 ├── tests/
 │   ├── fakes/                     # SyntheticVideoCapture & SyntheticAudioCapture
 │   ├── unit/                      # GoogleTest unit & sanitizer suites
-│   ├── integration/               # Codec, WebRTC loopback, PipeWire audio, and HIL tests
-│   └── e2e/                       # Playwright Chromium E2E test
+│   ├── integration/               # Codec, WebRTC loopback, fault-injection, PipeWire audio, and HIL tests
+│   └── e2e/                       # Playwright Chromium E2E test & benchmark_latency.py soak runner
 └── documentations/                # HLD, phased execution plan, testing architecture (.tex + .pdf)
 ```
 
